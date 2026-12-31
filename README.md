@@ -1,0 +1,124 @@
+# LVP / raclink
+
+LVP 是面向无人机/低空链路的视频传输实验工程，提供 **LVP over SRT** 传输栈、控制通道、GStreamer 媒体适配、RTSP/MPEG-TS 出口，以及原生 **WebRTC peer**（H.264/H.265、DataChannel、NACK/RTX/ULPFEC）。
+
+## 能力概览
+
+- **LVP over SRT**：帧分片/重组、控制通道（码率/IDR 请求/Keepalive）、多目的地 fan-out、中继 relay、延迟统计。
+- **GStreamer 媒体路径**：外部流 ingest（passthrough / decode-encode）、多路编码、AAC/Opus 音频复用、MPEG-TS/SRT/UDP/RTSP 出口。
+- **原生 WebRTC peer**：`webrtcbin` 双端收发器、H.264/H.265、TCP 行协议 SDP/ICE 信令、DataChannel PING/PONG、NACK + RTX + ULPFEC、帧内时间戳延迟测量与质量校验。
+- **弱网验证**：`LD_PRELOAD` 出站确定性丢包/延迟注入、WebRTC baseline/完整 profile 对比、SRT 与 WebRTC 对比脚本。
+- **Gate B 抓包验证**：RTCP PLI/FIR/NACK 与发送端 IDR/forced-keyframe 行为的自动化验证。
+
+## 依赖
+
+Ubuntu 22.04 参考安装命令：
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake ninja-build pkg-config \
+  libssl-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+  gstreamer1.0-tools gstreamer1.0-nice \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  libgstrtspserver-1.0-dev
+```
+
+另需 **libsrt** 开发文件。如果不在系统默认路径，通过 `SRT_PREFIX` 指定；OpenSSL 非系统路径时通过 `OPENSSL_PREFIX` 指定。
+
+GTK/WebRTC 快速自检：
+
+```bash
+pkg-config --modversion gstreamer-webrtc-1.0
+gst-inspect-1.0 nicesrc >/dev/null && echo nicesrc-ok
+gst-inspect-1.0 webrtcbin >/dev/null && echo webrtcbin-ok
+```
+
+## 构建
+
+仓库使用 `build/` 目录存放全部编译产物（已加入 `.gitignore`，不入库）。
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DSRT_PREFIX=/tmp/lvp-deps/prefix \
+  -DOPENSSL_PREFIX=/tmp/lvp-deps/prefix
+cmake --build build -j
+```
+
+如果 libsrt 与 OpenSSL 已安装到系统默认路径，可省略两个 `*_PREFIX` 参数：
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build -j
+```
+
+### 构建产物位置
+
+所有 SDK 与可执行文件均在 `build/` 下：
+
+| 产物 | 说明 |
+|---|---|
+| `build/liblvp_core.a` | 核心库（时钟、缓冲、帧头/重组、码率控制、链路感知控制器） |
+| `build/liblvp_srt.a` | SRT 传输库 |
+| `build/liblvp_sdk.a` | LVP SDK（控制通道、发送/接收器、SDK 封装） |
+| `build/liblvp_gst.a` | GStreamer 媒体适配库（启用 GStreamer 时生成） |
+| `build/lvp_sender` | LVP/SRT 发送端（合成源或 GStreamer ingest） |
+| `build/lvp_receiver` | LVP/SRT 接收端（GStreamer sink/MPEG-TS/RTSP 出口） |
+| `build/lvp_relay` | LVP 中继/多路 fan-out |
+| `build/lvp_rtsp_server` | RTSP 出口辅助程序 |
+| `build/lvp_webrtc_peer` | 原生 WebRTC 双端 peer（`--role sender|receiver`） |
+| `build/lvp_webrtc_probe` | WebRTC/GStreamer 能力探针 |
+| `build/lvp_gst_bridge` | decode-encode 隔离桥 |
+| `build/lvp_srt_probe` / `build/lvp_srt_spike` | SRT 能力与基线工具 |
+| `build/liblvp_udp_impair.so` | 测试用出站丢包/延迟注入库 |
+
+公共头文件位于 `include/lvp/`。
+
+## 测试
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+覆盖单元测试、Plan A/Plan B E2E、SDK、WebRTC 收发与弱网恢复、Gate B RTCP 验证、网关外部流 ingest/egress、音频、RTSP 多客户端和硬件编码器矩阵。
+
+常用独立脚本：
+
+```bash
+# WebRTC 收发 + NACK/RTX/FEC 弱网对比
+bash tests/webrtc_e2e.sh build build
+
+# SRT 与 WebRTC 在弱网下的延迟/恢复对比
+bash tests/srt_vs_webrtc_weak.sh build build
+
+# Gate B：RTCP PLI/FIR 抓包与 webrtcbin 可控性验证
+bash tests/gateb_pli_fir_e2e.sh build build
+```
+
+## WebRTC peer 快速运行
+
+```bash
+# 终端 1：接收端
+./build/lvp_webrtc_peer --role receiver --signal-host 127.0.0.1 --signal-port 39000 \
+  --codec h265 --width 320 --height 180 --fps 30 --duration-s 8 \
+  --nack --fec --fec-percentage 50 --latency-ms 100
+
+# 终端 2：发送端
+./build/lvp_webrtc_peer --role sender --signal-port 39000 \
+  --codec h265 --width 320 --height 180 --fps 30 --bitrate-kbps 800 --duration-s 5 \
+  --nack --fec --fec-percentage 50 --latency-ms 100
+```
+
+常用参数：
+
+- `--codec h264|h265`
+- `--key-int-max N`、`--bitrate-kbps N`、`--fps N`
+- `--nack/--no-nack`、`--fec/--no-fec`、`--fec-percentage N`
+- `--latency-ms N`、`--duration-s N`
+- `--connected-marker PATH`：连接建立后写标记文件，用于弱网触发
+- `--request-keyframes-ms M1,M2`：接收端 Gate B 测试钩子（发送上游 keyframe 请求）
+
+## Gate B 结论说明
+
+`tests/gateb_pli_fir_e2e.sh` 通过真实 RTP/RTCP 路径（`rtpbin` 的 `send_rtcp_src_*` / `recv_rtcp_sink_*` pad probe）统计 PLI/FIR/NACK，并验证手动 keyframe 请求是否触发远端 PLI 以及发送端是否产生额外 IDR。脚本会输出 `GATE_B_*` 结论；当前 GStreamer 1.20.3 的 `webrtcbin` 没有公开 PLI/FIR 控制接口，标准 WebRTC 互操作路径上的 PLI 会被发送端转为 IDR，GDR 方案需据此选择原生 RTP/SDK 路径。
