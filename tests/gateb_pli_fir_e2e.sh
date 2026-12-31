@@ -145,12 +145,13 @@ for name in names:
     if r["rtcp_tx_pli_streaming"] > 0:
         auto_pli.append(name)
 
-print(f"{'case':22} {'enc':>4} {'idr':>4} {'valid%':>7} {'txPLI':>5} {'txPLIs':>7} "
-      f"{'rxPLI':>5} {'txFIR':>5} {'txNACK':>6} {'manual':>6}")
+print(f"{'case':22} {'enc':>4} {'idr':>4} {'dec':>4} {'valid':>5} {'valid%':>7} {'txPLI':>5} "
+      f"{'txPLIs':>7} {'rxPLI':>5} {'txFIR':>5} {'txNACK':>6} {'manual':>6}")
 for name in names:
     s, r = data[name]["s"], data[name]["r"]
     vr = r["valid_frame_ratio"] * 100.0
-    print(f"{name:22} {s['encoded_frames']:4d} {s['idr_frames']:4d} {vr:6.1f}% "
+    print(f"{name:22} {s['encoded_frames']:4d} {s['idr_frames']:4d} "
+          f"{r['frames_decoded']:4d} {r['valid_frames']:5d} {vr:6.1f}% "
           f"{r['rtcp_tx_pli']:5d} {r['rtcp_tx_pli_streaming']:7d} {s['rtcp_rx_pli']:5d} "
           f"{r['rtcp_tx_fir']:5d} {r['rtcp_tx_nack']:6d} {r['manual_keyframe_requests']:6d}")
 
