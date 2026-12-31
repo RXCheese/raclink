@@ -136,15 +136,16 @@ check(man["r"]["manual_keyframe_requests"] == 1, "gdr_manual_idr not sent")
 def pct_reduce(a, b):
     return (1.0 - float(b) / float(a)) * 100.0 if a else 0.0
 
-print(f"{'case':19} {'mode':4} {'push':>4} {'enc':>4} {'idr':>3} {'SEI':>3} {'frKey':>5} "
-      f"{'idrRx':>5} {'avgB':>6} {'p99B':>5} {'sP99':>5} {'sMax':>5} "
+print(f"{'case':19} {'mode':4} {'push':>4} {'enc':>4} {'idr':>3} {'SEI':>3} {'gdrRst':>6} "
+      f"{'frcIDR':>6} {'idrRx':>5} {'avgB':>6} {'p99B':>5} {'sP99':>5} {'sMax':>5} "
       f"{'dec':>4} {'valid%':>7} {'clean%':>7} {'latAvg':>7} {'p95':>8} {'p99':>8} "
       f"{'qoeReq':>6} {'manReq':>6}")
 for name in names:
     s, r = data[name]["s"], data[name]["r"]
     print(f"{name:19} {s['refresh_mode']:4} {s['frames_pushed']:4d} {s['encoded_frames']:4d} "
-          f"{s['idr_frames']:3d} {s['recovery_point_frames']:3d} {s['forced_keyframes']:5d} "
-          f"{s['idr_requests_received']:5d} {s['frame_bytes_avg']:6.1f} {s['frame_bytes_p99']:5d} "
+          f"{s['idr_frames']:3d} {s['recovery_point_frames']:3d} {s['gdr_restarts']:6d} "
+          f"{s['forced_keyframes']:6d} {s['idr_requests_received']:5d} "
+          f"{s['frame_bytes_avg']:6.1f} {s['frame_bytes_p99']:5d} "
           f"{s['steady_frame_bytes_p99']:5d} {s['steady_frame_bytes_max']:5d} "
           f"{r['frames_decoded']:4d} {r['valid_frame_ratio']*100:6.1f}% "
           f"{r['clean_frame_ratio']*100:6.1f}% {r['latency_ms_avg']:7.2f} "
@@ -202,7 +203,8 @@ peak_loss = pct_reduce(lq_i["s"]["steady_frame_bytes_p99"],
                        lq_g["s"]["steady_frame_bytes_p99"])
 print(f"GDR_LOSS20_PEAK_REDUCTION_STEADY_P99={peak_loss:.1f}%")
 print(f"GDR_S5_IDR_FALLBACK={'PASS' if s5_fallback else 'FAIL'} "
-      f"(forced_events={man['s']['forced_keyframes']}, "
+      f"(gdr_restarts={man['s']['gdr_restarts']}, "
+      f"forced_idr_events={man['s']['forced_keyframes']}, "
       f"idr_frames={gdr['s']['idr_frames']}->{man['s']['idr_frames']}, "
       f"recovery_SEI={gdr['s']['recovery_point_frames']}->{man['s']['recovery_point_frames']})")
 

@@ -309,7 +309,7 @@ Result<ControlReceived> ControlEndpoint::receive(int timeout_ms) {
     }
     const uint8_t raw_type = buffer[3];
     if (raw_type < static_cast<uint8_t>(ControlMessageType::Keepalive) ||
-        raw_type > static_cast<uint8_t>(ControlMessageType::BitrateCommand)) {
+        raw_type > static_cast<uint8_t>(ControlMessageType::TelemetryData)) {
         return makeError(ErrorCode::InvalidArgument, "unknown control message type");
     }
     if (readBe16(header, 4) != 0 || readBe16(header, 6) != 1 || readBe32(header, 44) != 0) {

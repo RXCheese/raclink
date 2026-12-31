@@ -69,6 +69,8 @@ add_library(lvp_core STATIC
     src/encoder_command_queue.cpp
     src/link_monitor.cpp
     src/link_aware_controller.cpp
+    src/adaptive_media.cpp
+    src/qos.cpp
 )
 target_include_directories(lvp_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(lvp_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -275,7 +277,20 @@ if(LVP_BUILD_TESTS)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/gdr_benefit_e2e.sh"
                     "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
         set_tests_properties(gdr_benefit_e2e PROPERTIES TIMEOUT 180)
+        add_test(NAME gdr_period_scan_e2e
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/gdr_period_scan_e2e.sh"
+                    "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
+        set_tests_properties(gdr_period_scan_e2e PROPERTIES TIMEOUT 240)
+        add_test(NAME adaptive_transport_e2e
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/adaptive_transport_e2e.sh"
+                    "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
+        set_tests_properties(adaptive_transport_e2e PROPERTIES TIMEOUT 120)
     endif()
+
+    add_executable(lvp_adaptive_tests tests/adaptive_media_tests.cpp)
+    target_compile_options(lvp_adaptive_tests PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(lvp_adaptive_tests PRIVATE lvp_core Threads::Threads)
+    add_test(NAME adaptive_media_tests COMMAND lvp_adaptive_tests)
 
     if(LVP_GSTREAMER_FOUND)
         add_test(NAME webrtc_phase0_probe

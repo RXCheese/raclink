@@ -47,4 +47,16 @@ public:
     Result<void> apply(TrafficClass, int) override { return {}; }
 };
 
+// Linux DSCP mapper: Control uses EF-like DSCP 46, Telemetry AF41 DSCP 34,
+// Video AF41 DSCP 34 by default. Applies IP_TOS (and SO_PRIORITY) best effort.
+class DscpQosMapper final : public IQosMapper {
+public:
+    DscpQosMapper(int control_dscp = 46, int telemetry_dscp = 34, int video_dscp = 34);
+    QosPolicy policy(TrafficClass tc) const override;
+    Result<void> apply(TrafficClass tc, int socket_fd) override;
+
+private:
+    int dscp_[3] = {46, 34, 34};
+};
+
 }  // namespace lvp

@@ -102,6 +102,12 @@ bash tests/native_rtp_e2e.sh build build
 
 # GDR 收益对比：帧大小峰值、延迟、质量、弱网恢复与 IDR 回退
 bash tests/gdr_benefit_e2e.sh build build
+
+# GDR 刷新周期扫描：10/15/30 帧在 clean/10%/20% 丢包下的权衡
+bash tests/gdr_period_scan_e2e.sh build build
+
+# 自适应传输：反馈/无线电指标 -> MediaController -> 码率/fps/分辨率
+bash tests/adaptive_transport_e2e.sh build build
 ```
 
 ## WebRTC peer 快速运行
@@ -152,6 +158,21 @@ bash tests/gdr_benefit_e2e.sh build build
 `tests/native_rtp_e2e.sh` 覆盖：IDR 基线、GDR 无周期 IDR（首帧 IDR + recovery point SEI）、手动 IDR 请求闭环、20% 丢包下 QoE 自动 IDR 与关闭 QoE 的对照。
 
 `tests/gdr_benefit_e2e.sh` 进一步对比 IDR 与 GDR 在干净/10% 丢包/20% 丢包、QoE-IDR 开/关以及手动 IDR 回退下的帧大小峰值、延迟与有效帧率，并输出 `GDR_S1`~`GDR_S5` 判定和 `GDR_BENEFIT_VERDICT`。
+
+### 自适应传输与 QoS（`--adaptive`）
+
+`lvp_rtp_peer --adaptive` 在原生 RTP 路径上启用了独立的适配层：
+
+- **反馈**：接收端通过加密 `ControlEndpoint` 每 200ms 发送 `TransportFeedback`（丢包/抖动/队列时延/接收码率），控制面核心同时提供 RTCP RR 编解码。
+- **MediaController**：合并反馈与无线电链路指标（`--radio-loss/--radio-snr-db/--radio-rtt-ms/--radio-bandwidth-kbps` 等）输出媒体预算：
+  - 动态码率：运行时设置 `x264enc bitrate`，并受带宽估计 × 0.8 约束；
+  - 动态帧率：发送端源按目标 fps 重新调度；
+  - 动态分辨率：`videoscale + capsfilter` 按预算切换 I420 分辨率；
+  - GDR/FEC 预算：输出 `budget_gdr_period_frames`、`budget_fec_percentage` 及 `request_idr` 回退标记。
+- **发送端 pacing/有界队列**：`TokenBucketPacer` 挂在 RTP 输出 pad 上对包做限速；核心库提供 `BoundedFrameQueue`（有界帧队列/丢旧帧策略）。
+- **接收端自适应 jitter buffer**：`AdaptiveJitterBuffer` 按 RTT/抖动/丢包调整 `rtpjitterbuffer latency`。
+- **控制/遥测独立 QoS 平面**：`ControlData` ping/echo 与 `TelemetryData` 走加密控制通道，独立于视频 RTP；控制 DSCP 46、视频/遥测 DSCP 34，核心库提供严格优先级 `PriorityQosScheduler`（Control > Telemetry > Video，队列满时优先丢低优先级）。
+- **状态说明**：`--adaptive` 默认关闭，保持既有 GDR/IDR 回归参数可复现；当前原生路径的 ICE/DTLS-SRTP、NACK/RTX/FEC 与安全身份尚未接入本适配层（标准 WebRTC 骨架仍由 `lvp_webrtc_peer` 提供），是下一阶段工作。
 
 ## Gate B 结论说明
 

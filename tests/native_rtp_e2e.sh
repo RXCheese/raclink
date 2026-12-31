@@ -83,7 +83,8 @@ run_case() {
 
 DUR=4
 run_case clean_idr 0 "$DUR" "--refresh-mode idr" "" || exit 1
-run_case clean_gdr 0 "$DUR" "--refresh-mode gdr" "" || exit 1
+run_case clean_gdr 0 "$DUR" "--refresh-mode gdr --gdr-period-frames 30" "" || exit 1
+run_case gdr_manual_restart 0 "$DUR" "--refresh-mode gdr --gdr-period-frames 30" "--request-keyframes-ms 1600" || exit 1
 run_case manual_idr 0 "$DUR" "--refresh-mode idr" "--request-keyframes-ms 1600" || exit 1
 run_case loss_qoe_idr 5 "$DUR" "--refresh-mode idr" "" || exit 1
 run_case loss_no_qoe 5 "$DUR" "--refresh-mode idr" "--no-qoe-idr" || exit 1
@@ -91,7 +92,7 @@ run_case loss_no_qoe 5 "$DUR" "--refresh-mode idr" "--no-qoe-idr" || exit 1
 python3 - "$WORK" <<'PY'
 import json, pathlib, sys
 work = pathlib.Path(sys.argv[1])
-names = ["clean_idr", "clean_gdr", "manual_idr", "loss_qoe_idr", "loss_no_qoe"]
+names = ["clean_idr", "clean_gdr", "gdr_manual_restart", "manual_idr", "loss_qoe_idr", "loss_no_qoe"]
 data = {}
 for name in names:
     def last(role):
@@ -125,6 +126,19 @@ check(gdr["s"]["idr_frames"] < clean["s"]["idr_frames"],
       f"clean_gdr idr_frames {gdr['s']['idr_frames']} not < clean {clean['s']['idr_frames']}")
 check(gdr["s"]["recovery_point_frames"] >= 1,
       "clean_gdr did not observe recovery point SEI")
+check(gdr["s"]["gdr_cycles"] > 0, "clean_gdr did not report GDR cycles")
+
+gr = data["gdr_manual_restart"]
+check(gr["r"]["manual_keyframe_requests"] == 1, "GDR restart request was not sent")
+check(gr["r"]["idr_requests_sent"] == 1, "GDR restart control count mismatch")
+check(gr["s"]["idr_requests_received"] == 1, "sender did not receive GDR restart request")
+check(gr["s"]["gdr_restarts"] == 1, "sender did not count GDR_RESTART")
+check(gr["s"]["forced_keyframes"] == 0, "GDR_RESTART must not be counted as IDR force")
+check(gr["s"]["idr_frames"] == gdr["s"]["idr_frames"],
+      "GDR_RESTART must not create an extra IDR")
+check(gr["s"]["gdr_cycles"] > gdr["s"]["gdr_cycles"],
+      "GDR_RESTART did not start a new GDR cycle/recovery point")
+check(gr["r"]["valid_frame_ratio"] >= 0.98, "gdr_manual_restart valid ratio < 0.98")
 
 man = data["manual_idr"]
 check(man["r"]["manual_keyframe_requests"] == 1, "manual IDR request was not sent")
@@ -149,17 +163,18 @@ check(ln["s"]["forced_keyframes"] == 0, "loss_no_qoe unexpectedly forced keyfram
 check(ln["s"]["idr_frames"] == clean["s"]["idr_frames"],
       "loss_no_qoe idr_frames should match GOP baseline")
 
-print(f"{'case':16} {'push':>4} {'enc':>4} {'idr':>4} {'recSEI':>6} {'frcKey':>6} "
-      f"{'idrRx':>5} {'dec':>4} {'valid%':>7} {'clean%':>7} {'lat_p95':>8} "
-      f"{'idrSent':>7} {'manReq':>6} {'qoeReq':>6}")
+print(f"{'case':19} {'push':>4} {'enc':>4} {'idr':>4} {'recSEI':>6} {'gdrCyc':>6} "
+      f"{'gdrRst':>6} {'frcIDR':>6} {'idrRx':>5} {'dec':>4} {'valid%':>7} "
+      f"{'clean%':>7} {'lat_p95':>8} {'idrSent':>7} {'manReq':>6} {'qoeReq':>6}")
 for name in names:
     s, r = data[name]["s"], data[name]["r"]
-    print(f"{name:16} {s['frames_pushed']:4d} {s['encoded_frames']:4d} {s['idr_frames']:4d} "
-          f"{s['recovery_point_frames']:6d} {s['forced_keyframes']:6d} "
-          f"{s['idr_requests_received']:5d} {r['frames_decoded']:4d} "
-          f"{r['valid_frame_ratio']*100:6.1f}% {r['clean_frame_ratio']*100:6.1f}% "
-          f"{r['latency_ms_p95']:8.2f} {r['idr_requests_sent']:7d} "
-          f"{r['manual_keyframe_requests']:6d} {r['qoe_idr_requests']:6d}")
+    print(f"{name:19} {s['frames_pushed']:4d} {s['encoded_frames']:4d} {s['idr_frames']:4d} "
+          f"{s['recovery_point_frames']:6d} {s['gdr_cycles']:6d} {s['gdr_restarts']:6d} "
+          f"{s['forced_keyframes']:6d} {s['idr_requests_received']:5d} "
+          f"{r['frames_decoded']:4d} {r['valid_frame_ratio']*100:6.1f}% "
+          f"{r['clean_frame_ratio']*100:6.1f}% {r['latency_ms_p95']:8.2f} "
+          f"{r['idr_requests_sent']:7d} {r['manual_keyframe_requests']:6d} "
+          f"{r['qoe_idr_requests']:6d}")
 
 print("PASS: minimal controllable native RTP path (H.264 + UDP + LVP control IDR)")
 PY

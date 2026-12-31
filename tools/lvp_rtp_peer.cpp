@@ -24,13 +24,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "lvp/adaptive_media.hpp"
 #include "lvp/control_channel.hpp"
+#include "lvp/qos.hpp"
 
 namespace {
 
@@ -41,14 +44,29 @@ using lvp::ControlPeer;
 using lvp::ControlReceived;
 using lvp::ControlSide;
 using lvp::IdrRequest;
+using lvp::AdaptiveJitterBuffer;
+using lvp::decodeTransportFeedback;
+using lvp::DscpQosMapper;
+using lvp::encodeTransportFeedback;
+using lvp::JitterBufferConfig;
+using lvp::LinkMetrics;
+using lvp::LinkState;
+using lvp::MediaBudget;
+using lvp::MediaController;
+using lvp::MediaControllerConfig;
 using lvp::SessionId;
 using lvp::TimestampNs;
+using lvp::TokenBucketPacer;
+using lvp::TrafficClass;
+using lvp::TransportFeedback;
 
 uint64_t nowNs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
             .count());
 }
+
+double clamp01(double v) { return std::max(0.0, std::min(1.0, v)); }
 
 enum class Role { Sender, Receiver };
 
@@ -60,6 +78,7 @@ struct Config {
     int fps = 30;
     int bitrate_kbps = 800;
     int key_int_max = 30;
+    int gdr_period_frames = 0;  // GDR mode: explicit refresh period; 0 = key_int_max
     int duration_s = 4;
     int latency_ms = 100;
     std::string refresh_mode = "idr";  // idr | gdr
@@ -74,7 +93,30 @@ struct Config {
     std::string test_key = "lvp-lab-test-key";
     std::vector<int> request_keyframes_ms;
     std::string connected_marker;
+
+    // Adaptive congestion/transport options (opt-in; default keeps GDR test
+    // behavior stable).
+    bool adaptive = false;
+    int min_bitrate_kbps = 300;
+    int max_bitrate_kbps = 2000;
+    int min_fps = 10;
+    int max_fps = 30;
+    int min_width = 160;
+    int min_height = 90;
+    int max_width = 640;
+    int max_height = 360;
+    int gdr_min_period_frames = 10;
+    int gdr_max_period_frames = 30;
+    bool adaptive_jitter = true;
+    double radio_snr_db = 25.0;
+    double radio_rssi_dbm = -55.0;
+    double radio_loss = 0.0;
+    double radio_rtt_ms = 0.0;
+    double radio_queue_delay_ms = 0.0;
+    int radio_bandwidth_kbps = 0;
 };
+
+double percentile(std::vector<double> values, double p);
 
 struct EncodedFacts {
     bool idr = false;
@@ -163,6 +205,8 @@ struct PeerState {
     GstElement* appsrc = nullptr;
     GstElement* appsink = nullptr;
     GstElement* encoder = nullptr;
+    GstElement* jitter = nullptr;
+    GstElement* rescaps = nullptr;
 
     ControlEndpoint control;
     SessionId session_id{};
@@ -181,6 +225,8 @@ struct PeerState {
     std::atomic<uint64_t> encoded_frames{0};
     std::atomic<uint64_t> idr_frames{0};
     std::atomic<uint64_t> recovery_point_frames{0};
+    std::atomic<uint64_t> gdr_cycles{0};
+    std::atomic<uint64_t> gdr_restarts{0};
     std::atomic<uint64_t> forced_keyframes{0};
     std::atomic<uint64_t> idr_requests_received{0};
     std::atomic<uint64_t> idr_requests_throttled{0};
@@ -189,6 +235,47 @@ struct PeerState {
     std::atomic<uint64_t> qoe_idr_requests{0};
     std::atomic<uint64_t> control_rx{0};
     std::atomic<uint64_t> latency_samples{0};
+    std::atomic<uint64_t> received_bytes{0};
+    std::atomic<double> latency_jitter_ms{0.0};
+
+    // Adaptive transport / QoS / control-plane data metrics.
+    std::atomic<uint64_t> feedback_sent{0};
+    std::atomic<uint64_t> feedback_rx{0};
+    std::atomic<uint64_t> control_data_tx{0};
+    std::atomic<uint64_t> control_data_rx{0};
+    std::atomic<uint64_t> telemetry_tx{0};
+    std::atomic<uint64_t> telemetry_rx{0};
+    std::atomic<uint64_t> budget_changes{0};
+    std::atomic<uint64_t> bitrate_applies{0};
+    std::atomic<uint64_t> resolution_applies{0};
+    std::atomic<uint64_t> jitter_updates{0};
+    std::atomic<uint64_t> pacer_delays{0};
+    std::atomic<uint64_t> idr_fallback_requests{0};
+    std::atomic<int> target_fps{30};
+    std::atomic<int> target_width{320};
+    std::atomic<int> target_height{180};
+    std::atomic<uint32_t> target_bitrate_bps{0};
+    std::atomic<int> budget_gdr_period{0};
+    std::atomic<int> budget_fec_percentage{0};
+    std::atomic<int> budget_width{0};
+    std::atomic<int> budget_height{0};
+    std::atomic<int> budget_fps{0};
+    std::atomic<uint32_t> budget_bitrate_bps{0};
+    std::atomic<uint64_t> jitter_latency_ms{100};
+    std::string budget_reason = "init";
+    std::mutex rtt_mu;
+    std::vector<double> control_rtt_ms;
+    std::vector<uint8_t> pending_control_ping;
+    uint64_t control_seq = 0;
+    TimestampNs last_feedback_ns = 0;
+    TimestampNs last_control_data_ns = 0;
+    TimestampNs last_telemetry_ns = 0;
+    uint64_t feedback_seq = 0;
+    uint64_t telemetry_seq = 0;
+    std::unique_ptr<MediaController> media_controller;
+    std::unique_ptr<AdaptiveJitterBuffer> jitter_controller;
+    DscpQosMapper qos_mapper;
+    std::unique_ptr<TokenBucketPacer> pacer;
 
     std::atomic<TimestampNs> first_decoded_ns{0};
     std::mutex latency_mu;
@@ -221,6 +308,9 @@ GstPadProbeReturn encoderSrcProbe(GstPad*, GstPadProbeInfo* info, gpointer user_
         const EncodedFacts facts = scanH264AccessUnit(map.data, map.size);
         if (facts.idr) st->idr_frames.fetch_add(1);
         if (facts.recovery_point) st->recovery_point_frames.fetch_add(1);
+        if (st->cfg.refresh_mode == "gdr" && (facts.idr || facts.recovery_point)) {
+            st->gdr_cycles.fetch_add(1);
+        }
         gst_buffer_unmap(buf, &map);
     }
     return GST_PAD_PROBE_OK;
@@ -262,25 +352,224 @@ bool sendForceKeyUnit(PeerState* st) {
     return ok != FALSE;
 }
 
+LinkMetrics makeRadioMetrics(const Config& cfg) {
+    LinkMetrics m{};
+    m.available = true;
+    m.state = LinkState::Up;
+    m.snr_db = cfg.radio_snr_db;
+    m.rssi_dbm = cfg.radio_rssi_dbm;
+    m.loss_rate = cfg.radio_loss;
+    m.rtt_ms = cfg.radio_rtt_ms;
+    m.queue_delay_ms = cfg.radio_queue_delay_ms;
+    m.bandwidth_estimate_bps =
+        cfg.radio_bandwidth_kbps > 0 ? static_cast<uint64_t>(cfg.radio_bandwidth_kbps) * 1000ULL
+                                     : 0ULL;
+    return m;
+}
+
+void applyBudget(PeerState* st, const MediaBudget& budget) {
+    st->budget_bitrate_bps.store(budget.bitrate_bps);
+    st->budget_fps.store(budget.fps);
+    st->budget_width.store(budget.width);
+    st->budget_height.store(budget.height);
+    st->budget_gdr_period.store(budget.gdr_period_frames);
+    st->budget_fec_percentage.store(budget.fec_percentage);
+    st->budget_reason = budget.reason;
+    st->budget_changes.store(st->media_controller ? st->media_controller->changeCount() : 0);
+
+    if (st->encoder) {
+        const int kbps = std::max(1, static_cast<int>(budget.bitrate_bps / 1000));
+        g_object_set(st->encoder, "bitrate", kbps, nullptr);
+        st->bitrate_applies.fetch_add(1);
+        st->target_bitrate_bps.store(budget.bitrate_bps);
+    }
+    if (st->cfg.adaptive) {
+        const int fps = std::max(1, budget.fps);
+        st->target_fps.store(fps);
+        if (st->rescaps && (budget.width != st->target_width.load() ||
+                            budget.height != st->target_height.load())) {
+            GstCaps* caps = gst_caps_new_simple(
+                "video/x-raw", "format", G_TYPE_STRING, "I420", "width", G_TYPE_INT,
+                budget.width, "height", G_TYPE_INT, budget.height, nullptr);
+            g_object_set(st->rescaps, "caps", caps, nullptr);
+            gst_caps_unref(caps);
+            st->target_width.store(budget.width);
+            st->target_height.store(budget.height);
+            st->resolution_applies.fetch_add(1);
+        }
+    }
+    if (st->pacer) st->pacer->setBitrate(budget.bitrate_bps);
+    if (budget.request_idr) {
+        st->idr_fallback_requests.fetch_add(1);
+        std::fprintf(stderr, "[rtp] budget requested IDR fallback (reason=%s)\n",
+                     budget.reason.c_str());
+    }
+}
+
+void sendControlDataPing(PeerState* st, TimestampNs now_ns) {
+    if (st->peer_control.port == 0 || !st->cfg.adaptive) return;
+    std::vector<uint8_t> payload(16, 0);
+    const uint64_t seq = ++st->control_seq;
+    for (int i = 0; i < 8; ++i) {
+        payload[static_cast<size_t>(i)] = static_cast<uint8_t>((seq >> (56 - i * 8)) & 0xff);
+        payload[8 + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((static_cast<uint64_t>(now_ns) >> (56 - i * 8)) & 0xff);
+    }
+    auto r = st->control.send(st->session_id, st->peer_control.host,
+                              st->peer_control.port, ControlMessageType::ControlData, payload);
+    if (r) st->control_data_tx.fetch_add(1);
+}
+
+void sendTelemetrySample(PeerState* st, TimestampNs now_ns) {
+    if (st->peer_control.port == 0 || !st->cfg.adaptive) return;
+    std::vector<uint8_t> payload(16, 0);
+    const uint64_t seq = ++st->telemetry_seq;
+    for (int i = 0; i < 8; ++i) {
+        payload[static_cast<size_t>(i)] = static_cast<uint8_t>((seq >> (56 - i * 8)) & 0xff);
+        payload[8 + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((static_cast<uint64_t>(now_ns) >> (56 - i * 8)) & 0xff);
+    }
+    auto r = st->control.send(st->session_id, st->peer_control.host,
+                              st->peer_control.port, ControlMessageType::TelemetryData, payload);
+    if (r) st->telemetry_tx.fetch_add(1);
+}
+
+TransportFeedback buildReceiverFeedback(PeerState* st, TimestampNs now_ns) {
+    TransportFeedback fb{};
+    fb.sequence = ++st->feedback_seq;
+    fb.timestamp_ns = now_ns;
+    const uint64_t decoded = st->frames_decoded.load();
+    const uint64_t invalid = st->invalid_frames.load();
+    fb.packets_received = decoded;
+    fb.packets_lost = invalid;
+    fb.packet_loss_rate =
+        decoded > 0 ? clamp01(static_cast<double>(invalid) / static_cast<double>(decoded)) : 0.0;
+    std::vector<double> values;
+    {
+        std::lock_guard<std::mutex> lock(st->latency_mu);
+        values = st->latency_ms;
+    }
+    double jitter = 0.0;
+    double queue_delay = 0.0;
+    if (values.size() >= 2) {
+        std::sort(values.begin(), values.end());
+        const double p50 = percentile(values, 0.50);
+        const double p95 = percentile(values, 0.95);
+        jitter = std::max(0.0, p95 - p50);
+        queue_delay = std::max(0.0, p95 - p50);
+        st->latency_jitter_ms.store(jitter);
+    }
+    fb.jitter_ms = jitter;
+    fb.queue_delay_ms = queue_delay;
+    const double elapsed_s =
+        std::chrono::duration<double>(Clock::now() - st->start_time).count();
+    fb.recv_bitrate_bps = elapsed_s > 0.1
+                              ? static_cast<uint64_t>(st->received_bytes.load() * 8.0 / elapsed_s)
+                              : 0;
+    fb.bandwidth_estimate_bps = 0;
+    fb.link_available = true;
+    return fb;
+}
+
+void serviceReceiverAdaptive(PeerState* st, TimestampNs now_ns) {
+    if (!st->cfg.adaptive) return;
+    const TimestampNs period = 200'000'000LL;
+    // Echo/control plane data: receiver handles sender control pings and echoes.
+    while (auto cr = st->control.receive(0)) {
+        const auto& msg = cr.value();
+        st->control_rx.fetch_add(1);
+        if (msg.type == ControlMessageType::ControlData) {
+            st->control_data_rx.fetch_add(1);
+            if (st->control.send(st->session_id, msg.peer_host, msg.peer_port,
+                                 ControlMessageType::ControlData, msg.payload)) {
+                st->control_data_tx.fetch_add(1);
+            }
+        }
+    }
+    if (now_ns - st->last_telemetry_ns >= 100'000'000LL) {
+        st->last_telemetry_ns = now_ns;
+        sendTelemetrySample(st, now_ns);
+    }
+    if (now_ns - st->last_feedback_ns >= period) {
+        st->last_feedback_ns = now_ns;
+        const TransportFeedback fb = buildReceiverFeedback(st, now_ns);
+        const std::vector<uint8_t> payload = encodeTransportFeedback(fb);
+        auto r = st->control.send(st->session_id, st->peer_control.host, st->peer_control.port,
+                                  ControlMessageType::TransportFeedback, payload);
+        if (r) st->feedback_sent.fetch_add(1);
+        if (st->jitter_controller) {
+            const int target = st->jitter_controller->update(fb, now_ns);
+            if (static_cast<uint64_t>(target) != st->jitter_latency_ms.load()) {
+                if (st->jitter) {
+                    g_object_set(st->jitter, "latency", static_cast<guint>(target), nullptr);
+                }
+                st->jitter_latency_ms.store(target);
+                st->jitter_updates.fetch_add(1);
+            }
+        }
+    }
+}
+
 void pollSenderControl(PeerState* st) {
     while (auto cr = st->control.receive(0)) {
         const auto& msg = cr.value();
         st->control_rx.fetch_add(1);
-        if (msg.type != ControlMessageType::IdrRequest) continue;
-        auto req = lvp::decodeIdrRequest(msg.payload);
-        if (!req) continue;
-        st->idr_requests_received.fetch_add(1);
         const TimestampNs now = static_cast<TimestampNs>(nowNs());
-        const TimestampNs min_interval =
-            static_cast<TimestampNs>(st->cfg.idr_min_interval_ms) * 1'000'000LL;
-        if (now - st->last_force_key_ns < min_interval) {
-            st->idr_requests_throttled.fetch_add(1);
-            continue;
+        if (msg.type == ControlMessageType::IdrRequest) {
+            auto req = lvp::decodeIdrRequest(msg.payload);
+            if (!req) continue;
+            st->idr_requests_received.fetch_add(1);
+            const TimestampNs min_interval =
+                static_cast<TimestampNs>(st->cfg.idr_min_interval_ms) * 1'000'000LL;
+            if (now - st->last_force_key_ns < min_interval) {
+                st->idr_requests_throttled.fetch_add(1);
+                continue;
+            }
+            if (sendForceKeyUnit(st)) {
+                st->last_force_key_ns = now;
+                if (st->cfg.refresh_mode == "gdr") {
+                    // In GDR mode x264enc turns force-key-unit into a GDR cycle
+                    // restart (new recovery point), not an IDR.
+                    st->gdr_restarts.fetch_add(1);
+                    std::fprintf(stderr, "[rtp] GDR_RESTART sent (recovery point restart)\n");
+                } else {
+                    st->forced_keyframes.fetch_add(1);
+                }
+            }
+        } else if (msg.type == ControlMessageType::TransportFeedback) {
+            auto fb = decodeTransportFeedback(msg.payload);
+            if (!fb) continue;
+            st->feedback_rx.fetch_add(1);
+            if (st->media_controller) {
+                const MediaBudget budget =
+                    st->media_controller->update(now, fb.value(), makeRadioMetrics(st->cfg));
+                applyBudget(st, budget);
+            }
+        } else if (msg.type == ControlMessageType::ControlData) {
+            st->control_data_rx.fetch_add(1);
+            if (msg.payload.size() >= 16) {
+                uint64_t sent_ns = 0;
+                for (int i = 0; i < 8; ++i) {
+                    sent_ns = (sent_ns << 8) | msg.payload[8 + static_cast<size_t>(i)];
+                }
+                const double rtt_ms =
+                    static_cast<double>(now - static_cast<TimestampNs>(sent_ns)) / 1e6;
+                if (rtt_ms >= 0.0 && rtt_ms < 60000.0) {
+                    std::lock_guard<std::mutex> lock(st->rtt_mu);
+                    st->control_rtt_ms.push_back(rtt_ms);
+                }
+            }
+        } else if (msg.type == ControlMessageType::TelemetryData) {
+            st->telemetry_rx.fetch_add(1);
         }
-        if (sendForceKeyUnit(st)) {
-            st->last_force_key_ns = now;
-            st->forced_keyframes.fetch_add(1);
-        }
+    }
+}
+
+void serviceSenderAdaptive(PeerState* st, TimestampNs now_ns) {
+    if (!st->cfg.adaptive) return;
+    if (now_ns - st->last_control_data_ns >= 100'000'000LL) {
+        st->last_control_data_ns = now_ns;
+        sendControlDataPing(st, now_ns);
     }
 }
 
@@ -308,6 +597,7 @@ void serviceReceiverRequests(PeerState* st) {
             std::fprintf(stderr, "[rtp] QoE IDR request sent\n");
         }
     }
+    serviceReceiverAdaptive(st, now);
 }
 
 gboolean onTimer(gpointer data) {
@@ -315,6 +605,7 @@ gboolean onTimer(gpointer data) {
     if (st->stop.load()) return G_SOURCE_REMOVE;
     if (st->cfg.role == Role::Sender) {
         pollSenderControl(st);
+        serviceSenderAdaptive(st, static_cast<TimestampNs>(nowNs()));
     } else {
         serviceReceiverRequests(st);
     }
@@ -342,19 +633,25 @@ void writeReadyMarker(PeerState* st) {
 void sourceThread(PeerState* st) {
     const int w = st->cfg.width;
     const int h = st->cfg.height;
-    const int fps = st->cfg.fps > 0 ? st->cfg.fps : 30;
     const size_t y_size = static_cast<size_t>(w) * static_cast<size_t>(h);
     const size_t uv_size = y_size / 4;
-    auto start = Clock::now();
-    int64_t idx = 0;
+    const int cell_w = std::max(1, w / 16);
+    const int cell_h = std::max(1, (h / 2) / 3);
+    const auto start = Clock::now();
+    TimestampNs next_due_ns = 0;
     while (!st->stop.load()) {
-        const auto target = start + std::chrono::nanoseconds(
-            static_cast<int64_t>(idx) * 1'000'000'000LL / fps);
-        const auto now = Clock::now();
-        if (now < target) {
-            std::this_thread::sleep_until(target);
+        const int fps = std::max(1, st->target_fps.load());
+        TimestampNs now_abs = static_cast<TimestampNs>(nowNs());
+        if (next_due_ns == 0) next_due_ns = now_abs;
+        if (now_abs < next_due_ns) {
+            const TimestampNs wait_ns = next_due_ns - now_abs;
+            std::this_thread::sleep_for(
+                std::chrono::nanoseconds(std::min<TimestampNs>(wait_ns, 20'000'000LL)));
             if (st->stop.load()) break;
+            continue;
         }
+        const auto elapsed_d = std::chrono::duration<double>(Clock::now() - start).count();
+        if (st->cfg.duration_s > 0 && elapsed_d >= st->cfg.duration_s) break;
         const uint32_t ts_ms = static_cast<uint32_t>((nowNs() / 1'000'000ULL) & 0xFFFFFFFFULL);
         GstBuffer* buf = gst_buffer_new_allocate(nullptr, y_size + 2 * uv_size, nullptr);
         if (!buf) break;
@@ -365,24 +662,26 @@ void sourceThread(PeerState* st) {
         }
         std::memset(map.data, 128, y_size + 2 * uv_size);
         uint8_t* y = map.data;
-        // Same 48-bit pattern/magic as lvp_webrtc_peer: low 32 bits timestamp,
-        // high 16 bits 0xA5C3 magic, 48 blocks (3 rows x 16 columns).
+        // Resolution-independent 48-bit pattern/magic in the top half: low 32
+        // bits timestamp, high 16 bits 0xA5C3, 3 rows x 16 columns.
         const uint64_t pattern = static_cast<uint64_t>(ts_ms) |
                                  (static_cast<uint64_t>(0xA5C3u) << 32);
         for (int bit = 0; bit < 48; ++bit) {
             const int row = bit / 16;
             const int col = bit % 16;
             const uint8_t val = ((pattern >> bit) & 1u) ? 255 : 0;
-            const int x0 = col * 16;
-            const int y0 = row * 16;
-            for (int yy = 0; yy < 16; ++yy) {
-                std::memset(y + (y0 + yy) * w + x0, val, 16);
+            const int x0 = col * cell_w;
+            const int y0 = row * cell_h;
+            for (int yy = 0; yy < cell_h; ++yy) {
+                std::memset(y + (y0 + yy) * w + x0, val, static_cast<size_t>(cell_w));
             }
         }
         gst_buffer_unmap(buf, &map);
-        GST_BUFFER_PTS(buf) = gst_util_uint64_scale(idx, GST_SECOND, fps);
+        const TimestampNs pts_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        GST_BUFFER_PTS(buf) = static_cast<GstClockTime>(pts_ns);
         GST_BUFFER_DTS(buf) = GST_BUFFER_PTS(buf);
-        GST_BUFFER_DURATION(buf) = gst_util_uint64_scale(1, GST_SECOND, fps);
+        GST_BUFFER_DURATION(buf) = static_cast<GstClockTime>(1'000'000'000LL / fps);
         GstFlowReturn fr = gst_app_src_push_buffer(GST_APP_SRC(st->appsrc), buf);
         if (fr != GST_FLOW_OK) {
             std::fprintf(stderr, "[rtp] appsrc push failed: %d\n", static_cast<int>(fr));
@@ -390,10 +689,8 @@ void sourceThread(PeerState* st) {
         }
         writeReadyMarker(st);
         st->frames_pushed.fetch_add(1);
-        ++idx;
-        if (st->cfg.duration_s > 0 && idx >= static_cast<int64_t>(st->cfg.duration_s) * fps) {
-            break;
-        }
+        next_due_ns += 1'000'000'000LL / fps;
+        if (next_due_ns < now_abs) next_due_ns = now_abs + 1'000'000'000LL / fps;
     }
 }
 
@@ -411,28 +708,39 @@ void sinkThread(PeerState* st) {
             st->first_decoded_ns.store(static_cast<TimestampNs>(nowNs()));
         }
         GstBuffer* buf = gst_sample_get_buffer(sample);
-        if (!info_ok) {
-            GstCaps* caps = gst_sample_get_caps(sample);
-            if (caps && gst_video_info_from_caps(&info, caps)) info_ok = true;
+        GstCaps* caps = gst_sample_get_caps(sample);
+        if (caps) {
+            GstVideoInfo new_info{};
+            if (gst_video_info_from_caps(&new_info, caps)) {
+                info = new_info;
+                info_ok = true;
+            }
         }
         if (buf && info_ok) {
+            st->received_bytes.fetch_add(gst_buffer_get_size(buf));
             GstVideoFrame frame{};
             if (gst_video_frame_map(&frame, &info, buf, GST_MAP_READ)) {
                 const uint8_t* y = static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
                 const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0);
+                const int cell_w = std::max(1, info.width / 16);
+                const int cell_h = std::max(1, (info.height / 2) / 3);
                 uint64_t pattern = 0;
                 for (int bit = 0; bit < 48; ++bit) {
                     const int row = bit / 16;
                     const int col = bit % 16;
-                    const int x0 = col * 16;
-                    const int y0 = row * 16;
+                    const int x0 = col * cell_w + cell_w / 4;
+                    const int y0 = row * cell_h + cell_h / 4;
+                    const int sw = std::max(1, cell_w / 2);
+                    const int sh = std::max(1, cell_h / 2);
                     uint32_t sum = 0;
-                    for (int yy = 0; yy < 16; ++yy) {
-                        for (int xx = 0; xx < 16; ++xx) {
+                    uint32_t count = 0;
+                    for (int yy = 0; yy < sh; ++yy) {
+                        for (int xx = 0; xx < sw; ++xx) {
                             sum += y[(y0 + yy) * stride + x0 + xx];
+                            ++count;
                         }
                     }
-                    if (sum > 16u * 16u * 127u) pattern |= (1ULL << bit);
+                    if (count > 0 && sum > count * 127u) pattern |= (1ULL << bit);
                 }
                 const uint32_t ts_ms = static_cast<uint32_t>(pattern & 0xFFFFFFFFULL);
                 const uint16_t magic = static_cast<uint16_t>((pattern >> 32) & 0xFFFFULL);
@@ -440,7 +748,7 @@ void sinkThread(PeerState* st) {
                     st->valid_frames.fetch_add(1);
                     uint64_t err_sum = 0;
                     uint64_t count = 0;
-                    for (int yy = 48; yy < info.height; ++yy) {
+                    for (int yy = info.height / 2; yy < info.height; ++yy) {
                         const uint8_t* row = y + yy * stride;
                         for (int xx = 0; xx < info.width; ++xx) {
                             err_sum += static_cast<uint64_t>(
@@ -482,6 +790,24 @@ double percentile(std::vector<double> values, double p) {
         return values[idx] * (1.0 - frac) + values[idx + 1] * frac;
     }
     return values[idx];
+}
+
+std::string controlRttJson(PeerState* st) {
+    std::vector<double> values;
+    {
+        std::lock_guard<std::mutex> lock(st->rtt_mu);
+        values = st->control_rtt_ms;
+    }
+    double sum = 0.0;
+    for (double v : values) sum += v;
+    const double avg = values.empty() ? 0.0 : sum / static_cast<double>(values.size());
+    std::ostringstream os;
+    os.precision(2);
+    os << std::fixed;
+    os << "\"control_rtt_samples\":" << values.size() << ","
+       << "\"control_rtt_ms_avg\":" << avg << ","
+       << "\"control_rtt_ms_p95\":" << percentile(values, 0.95);
+    return os.str();
 }
 
 std::string latencyJson(PeerState* st) {
@@ -550,7 +876,11 @@ void printUsage(const char* argv0) {
         "  [--codec h264] (minimal native RTP path is H.264 only)\n"
         "  [--rtp-host H] [--peer-control-host H] [--peer-control-port P]\n"
         "  [--width W] [--height H] [--fps N] [--bitrate-kbps N] [--key-int-max N]\n"
-        "  [--duration-s N] [--latency-ms N] [--refresh-mode idr|gdr]\n"
+        "  [--gdr-period-frames N] [--duration-s N] [--latency-ms N] [--refresh-mode idr|gdr]\n"
+        "  [--adaptive] [--min/max-bitrate-kbps N] [--min/max-fps N] [--min/max-width N]\n"
+        "  [--min/max-height N] [--gdr-min/max-period-frames N] [--no-adaptive-jitter]\n"
+        "  [--radio-snr-db X] [--radio-rssi-dbm X] [--radio-loss F] [--radio-rtt-ms X]\n"
+        "  [--radio-queue-delay-ms X] [--radio-bandwidth-kbps N]\n"
         "  [--qoe-idr|--no-qoe-idr] [--idr-min-interval-ms N] [--session-name S]\n"
         "  [--request-keyframes-ms M1,M2] [--connected-marker PATH]\n",
         argv0);
@@ -591,6 +921,10 @@ bool parseArgs(int argc, char** argv, Config& cfg) {
             const char* v = next();
             if (!v) return false;
             cfg.key_int_max = std::atoi(v);
+        } else if (arg == "--gdr-period-frames") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.gdr_period_frames = std::atoi(v);
         } else if (arg == "--duration-s") {
             const char* v = next();
             if (!v) return false;
@@ -639,6 +973,74 @@ bool parseArgs(int argc, char** argv, Config& cfg) {
             const char* v = next();
             if (!v) return false;
             cfg.test_key = v;
+        } else if (arg == "--adaptive") {
+            cfg.adaptive = true;
+        } else if (arg == "--min-bitrate-kbps") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.min_bitrate_kbps = std::atoi(v);
+        } else if (arg == "--max-bitrate-kbps") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.max_bitrate_kbps = std::atoi(v);
+        } else if (arg == "--min-fps") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.min_fps = std::atoi(v);
+        } else if (arg == "--max-fps") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.max_fps = std::atoi(v);
+        } else if (arg == "--min-width") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.min_width = std::atoi(v);
+        } else if (arg == "--min-height") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.min_height = std::atoi(v);
+        } else if (arg == "--max-width") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.max_width = std::atoi(v);
+        } else if (arg == "--max-height") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.max_height = std::atoi(v);
+        } else if (arg == "--gdr-min-period-frames") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.gdr_min_period_frames = std::atoi(v);
+        } else if (arg == "--gdr-max-period-frames") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.gdr_max_period_frames = std::atoi(v);
+        } else if (arg == "--no-adaptive-jitter") {
+            cfg.adaptive_jitter = false;
+        } else if (arg == "--radio-snr-db") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_snr_db = std::atof(v);
+        } else if (arg == "--radio-rssi-dbm") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_rssi_dbm = std::atof(v);
+        } else if (arg == "--radio-loss") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_loss = std::atof(v);
+        } else if (arg == "--radio-rtt-ms") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_rtt_ms = std::atof(v);
+        } else if (arg == "--radio-queue-delay-ms") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_queue_delay_ms = std::atof(v);
+        } else if (arg == "--radio-bandwidth-kbps") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.radio_bandwidth_kbps = std::atoi(v);
         } else if (arg == "--request-keyframes-ms") {
             const char* v = next();
             if (!v) return false;
@@ -661,14 +1063,39 @@ bool parseArgs(int argc, char** argv, Config& cfg) {
     return true;
 }
 
+GstPadProbeReturn pacerPadProbe(GstPad*, GstPadProbeInfo* info, gpointer user_data) {
+    auto* st = static_cast<PeerState*>(user_data);
+    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf || !st->pacer) return GST_PAD_PROBE_OK;
+    const size_t bytes = gst_buffer_get_size(buf);
+    const TimestampNs now = static_cast<TimestampNs>(nowNs());
+    const uint64_t wait_ns = st->pacer->waitTimeNs(bytes, now);
+    if (wait_ns > 0) {
+        const uint64_t capped = std::min<uint64_t>(wait_ns, 20'000'000ULL);
+        g_usleep(static_cast<gulong>(capped / 1000));
+        st->pacer_delays.fetch_add(1);
+    }
+    st->pacer->consume(bytes, static_cast<TimestampNs>(nowNs()));
+    return GST_PAD_PROBE_OK;
+}
+
+int effectiveGdrPeriod(const Config& cfg) {
+    if (cfg.refresh_mode != "gdr") return 0;
+    return cfg.gdr_period_frames > 0 ? cfg.gdr_period_frames : cfg.key_int_max;
+}
+
 void setupSenderPipeline(PeerState* st) {
+    const int key_int_max =
+        st->cfg.refresh_mode == "gdr" ? effectiveGdrPeriod(st->cfg) : st->cfg.key_int_max;
     std::ostringstream desc;
     desc << "appsrc name=vsrc is-live=true format=time ! "
+         << "videoscale name=vdscale ! capsfilter name=rescfg caps=video/x-raw,format=I420,width="
+         << st->cfg.width << ",height=" << st->cfg.height << " ! "
          << "x264enc name=enc tune=zerolatency speed-preset=ultrafast key-int-max="
-         << st->cfg.key_int_max << " bitrate=" << st->cfg.bitrate_kbps << " ! "
+         << key_int_max << " bitrate=" << st->cfg.bitrate_kbps << " ! "
          << "h264parse config-interval=-1 ! rtph264pay name=pay config-interval=-1 pt=96 ! "
          << "udpsink name=rtpsink host=" << st->cfg.rtp_host << " port=" << st->cfg.rtp_port
-         << " sync=false async=false";
+         << " qos-dscp=34 sync=false async=false";
     GError* err = nullptr;
     st->pipeline = gst_parse_launch(desc.str().c_str(), &err);
     if (!st->pipeline) {
@@ -683,6 +1110,23 @@ void setupSenderPipeline(PeerState* st) {
     }
     st->appsrc = gst_bin_get_by_name(GST_BIN(st->pipeline), "vsrc");
     st->encoder = gst_bin_get_by_name(GST_BIN(st->pipeline), "enc");
+    st->rescaps = gst_bin_get_by_name(GST_BIN(st->pipeline), "rescfg");
+    st->target_fps.store(st->cfg.fps > 0 ? st->cfg.fps : 30);
+    st->target_width.store(st->cfg.width);
+    st->target_height.store(st->cfg.height);
+    if (st->cfg.adaptive) {
+        st->pacer = std::make_unique<TokenBucketPacer>(
+            static_cast<uint32_t>(std::max(1, st->cfg.bitrate_kbps)) * 1000u);
+        GstElement* pay = gst_bin_get_by_name(GST_BIN(st->pipeline), "pay");
+        if (pay) {
+            GstPad* src = gst_element_get_static_pad(pay, "src");
+            if (src) {
+                gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, pacerPadProbe, st, nullptr);
+                gst_object_unref(src);
+            }
+            gst_object_unref(pay);
+        }
+    }
     if (st->appsrc) {
         GstCaps* raw = gst_caps_new_simple(
             "video/x-raw", "format", G_TYPE_STRING, "I420", "width", G_TYPE_INT, st->cfg.width,
@@ -695,9 +1139,13 @@ void setupSenderPipeline(PeerState* st) {
     if (st->encoder) {
         if (st->cfg.refresh_mode == "gdr") {
             g_object_set(st->encoder, "intra-refresh", TRUE, nullptr);
-            std::fprintf(stderr, "[rtp] encoder refresh-mode=gdr intra-refresh=true\n");
+            std::fprintf(stderr,
+                         "[rtp] encoder refresh-mode=gdr intra-refresh=true "
+                         "gdr-period-frames=%d\n",
+                         key_int_max);
         } else {
-            std::fprintf(stderr, "[rtp] encoder refresh-mode=idr\n");
+            std::fprintf(stderr, "[rtp] encoder refresh-mode=idr key-int-max=%d\n",
+                         st->cfg.key_int_max);
         }
         attachEncoderProbe(st);
     }
@@ -725,6 +1173,16 @@ void setupReceiverPipeline(PeerState* st) {
     gst_caps_unref(rtp_caps);
     g_object_set(jitter, "latency", static_cast<guint>(st->cfg.latency_ms), "do-retransmission",
                  FALSE, nullptr);
+    st->jitter = jitter;
+    st->jitter_latency_ms.store(st->cfg.latency_ms);
+    if (st->cfg.adaptive && st->cfg.adaptive_jitter) {
+        JitterBufferConfig jcfg{};
+        jcfg.initial_ms = st->cfg.latency_ms;
+        jcfg.min_ms = std::min(40, st->cfg.latency_ms);
+        jcfg.max_ms = 400;
+        st->jitter_controller = std::make_unique<AdaptiveJitterBuffer>(
+            jcfg, static_cast<TimestampNs>(nowNs()));
+    }
     GstCaps* i420 = gst_caps_from_string("video/x-raw,format=I420");
     g_object_set(capsf, "caps", i420, nullptr);
     gst_caps_unref(i420);
@@ -781,6 +1239,35 @@ int main(int argc, char** argv) {
         return 1;
     }
     st.session_id = sid.value();
+    (void)st.qos_mapper.apply(TrafficClass::Control, st.control.socketFd());
+
+    if (cfg.role == Role::Sender && cfg.adaptive) {
+        MediaControllerConfig mc{};
+        mc.min_bitrate_bps = static_cast<uint32_t>(std::max(1, cfg.min_bitrate_kbps)) * 1000u;
+        mc.max_bitrate_bps = static_cast<uint32_t>(std::max(1, cfg.max_bitrate_kbps)) * 1000u;
+        mc.initial_bitrate_bps =
+            static_cast<uint32_t>(std::max(1, cfg.bitrate_kbps)) * 1000u;
+        mc.min_width = std::max(2, cfg.min_width);
+        mc.min_height = std::max(2, cfg.min_height);
+        mc.max_width = std::max(mc.min_width, cfg.max_width);
+        mc.max_height = std::max(mc.min_height, cfg.max_height);
+        mc.initial_width = cfg.width;
+        mc.initial_height = cfg.height;
+        mc.min_fps = std::max(1, cfg.min_fps);
+        mc.max_fps = std::max(mc.min_fps, cfg.max_fps);
+        mc.initial_fps = cfg.fps;
+        mc.enable_gdr = cfg.refresh_mode == "gdr";
+        mc.gdr_min_period_frames = std::max(1, cfg.gdr_min_period_frames);
+        mc.gdr_max_period_frames =
+            std::max(mc.gdr_min_period_frames, cfg.gdr_max_period_frames);
+        mc.initial_gdr_period_frames =
+            std::max(mc.gdr_min_period_frames,
+                     std::min(mc.gdr_max_period_frames, effectiveGdrPeriod(cfg) > 0
+                                                           ? effectiveGdrPeriod(cfg)
+                                                           : cfg.key_int_max));
+        st.media_controller =
+            std::make_unique<MediaController>(mc, static_cast<TimestampNs>(nowNs()));
+    }
 
     if (cfg.role == Role::Sender) {
         setupSenderPipeline(&st);
@@ -790,6 +1277,9 @@ int main(int argc, char** argv) {
     if (!st.pipeline) {
         std::fprintf(stderr, "[rtp] pipeline setup failed\n");
         return 1;
+    }
+    if (cfg.role == Role::Sender && st.media_controller) {
+        applyBudget(&st, st.media_controller->current());
     }
 
     GstBus* bus = gst_element_get_bus(st.pipeline);
@@ -845,19 +1335,47 @@ int main(int argc, char** argv) {
     if (cfg.role == Role::Sender) {
         std::printf(
             "{\"role\":\"sender\",\"frames_pushed\":%llu,\"encoded_frames\":%llu,"
-            "\"idr_frames\":%llu,\"recovery_point_frames\":%llu,\"forced_keyframes\":%llu,"
+            "\"idr_frames\":%llu,\"recovery_point_frames\":%llu,\"gdr_cycles\":%llu,"
+            "\"gdr_restarts\":%llu,\"forced_keyframes\":%llu,"
             "\"idr_requests_received\":%llu,\"idr_requests_throttled\":%llu,"
-            "\"control_rx\":%llu,\"refresh_mode\":\"%s\",\"key_int_max\":%d,%s"
-            "\"elapsed_s\":%.2f}\n",
+            "\"control_rx\":%llu,\"refresh_mode\":\"%s\",\"key_int_max\":%d,"
+            "\"gdr_period_frames\":%d,%s"
+            "\"adaptive\":%s,\"feedback_rx\":%llu,\"feedback_sent\":%llu,"
+            "\"budget_changes\":%llu,\"budget_reason\":\"%s\",\"budget_bitrate_bps\":%u,"
+            "\"budget_fps\":%d,\"budget_width\":%d,\"budget_height\":%d,"
+            "\"budget_gdr_period_frames\":%d,\"budget_fec_percentage\":%d,"
+            "\"bitrate_applies\":%llu,\"resolution_applies\":%llu,\"pacer_delays\":%llu,"
+            "\"idr_fallback_requests\":%llu,\"control_data_tx\":%llu,"
+            "\"control_data_rx\":%llu,\"telemetry_tx\":%llu,\"telemetry_rx\":%llu,"
+            "\"qos_dscp_control\":%d,\"qos_dscp_video\":34,%s,\"elapsed_s\":%.2f}\n",
             static_cast<unsigned long long>(st.frames_pushed.load()),
             static_cast<unsigned long long>(st.encoded_frames.load()),
             static_cast<unsigned long long>(st.idr_frames.load()),
             static_cast<unsigned long long>(st.recovery_point_frames.load()),
+            static_cast<unsigned long long>(st.gdr_cycles.load()),
+            static_cast<unsigned long long>(st.gdr_restarts.load()),
             static_cast<unsigned long long>(st.forced_keyframes.load()),
             static_cast<unsigned long long>(st.idr_requests_received.load()),
             static_cast<unsigned long long>(st.idr_requests_throttled.load()),
             static_cast<unsigned long long>(st.control_rx.load()),
-            cfg.refresh_mode.c_str(), cfg.key_int_max, frameBytesJson(&st).c_str(), elapsed);
+            cfg.refresh_mode.c_str(), cfg.key_int_max, effectiveGdrPeriod(cfg),
+            frameBytesJson(&st).c_str(), cfg.adaptive ? "true" : "false",
+            static_cast<unsigned long long>(st.feedback_rx.load()),
+            static_cast<unsigned long long>(st.feedback_sent.load()),
+            static_cast<unsigned long long>(st.budget_changes.load()),
+            st.budget_reason.c_str(), st.budget_bitrate_bps.load(), st.budget_fps.load(),
+            st.budget_width.load(), st.budget_height.load(), st.budget_gdr_period.load(),
+            st.budget_fec_percentage.load(),
+            static_cast<unsigned long long>(st.bitrate_applies.load()),
+            static_cast<unsigned long long>(st.resolution_applies.load()),
+            static_cast<unsigned long long>(st.pacer_delays.load()),
+            static_cast<unsigned long long>(st.idr_fallback_requests.load()),
+            static_cast<unsigned long long>(st.control_data_tx.load()),
+            static_cast<unsigned long long>(st.control_data_rx.load()),
+            static_cast<unsigned long long>(st.telemetry_tx.load()),
+            static_cast<unsigned long long>(st.telemetry_rx.load()),
+            st.qos_mapper.policy(TrafficClass::Control).dscp, controlRttJson(&st).c_str(),
+            elapsed);
     } else {
         const uint64_t decoded = st.frames_decoded.load();
         const uint64_t valid = st.valid_frames.load();
@@ -882,14 +1400,26 @@ int main(int argc, char** argv) {
             "\"invalid_frames\":%llu,\"valid_frame_ratio\":%.3f,\"clean_frames\":%llu,"
             "\"clean_frame_ratio\":%.3f,\"bg_mae_avg\":%.3f,"
             "\"idr_requests_sent\":%llu,\"manual_keyframe_requests\":%llu,"
-            "\"qoe_idr_requests\":%llu,\"first_frame_ms\":%.2f,%s,\"elapsed_s\":%.2f}\n",
+            "\"qoe_idr_requests\":%llu,\"first_frame_ms\":%.2f,%s,"
+            "\"adaptive\":%s,\"feedback_sent\":%llu,\"jitter_latency_ms\":%llu,"
+            "\"jitter_updates\":%llu,\"control_data_rx\":%llu,\"control_data_tx\":%llu,"
+            "\"telemetry_tx\":%llu,\"telemetry_rx\":%llu,\"qos_dscp_control\":%d,"
+            "\"elapsed_s\":%.2f}\n",
             static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(valid),
             static_cast<unsigned long long>(invalid), valid_ratio,
             static_cast<unsigned long long>(clean), clean_ratio, bg_mae_avg,
             static_cast<unsigned long long>(st.idr_requests_sent.load()),
             static_cast<unsigned long long>(st.manual_keyframe_requests.load()),
             static_cast<unsigned long long>(st.qoe_idr_requests.load()), first_frame_ms,
-            latencyJson(&st).c_str(), elapsed);
+            latencyJson(&st).c_str(), cfg.adaptive ? "true" : "false",
+            static_cast<unsigned long long>(st.feedback_sent.load()),
+            static_cast<unsigned long long>(st.jitter_latency_ms.load()),
+            static_cast<unsigned long long>(st.jitter_updates.load()),
+            static_cast<unsigned long long>(st.control_data_rx.load()),
+            static_cast<unsigned long long>(st.control_data_tx.load()),
+            static_cast<unsigned long long>(st.telemetry_tx.load()),
+            static_cast<unsigned long long>(st.telemetry_rx.load()),
+            st.qos_mapper.policy(TrafficClass::Control).dscp, elapsed);
     }
     std::fflush(stdout);
     return 0;

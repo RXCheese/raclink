@@ -19,6 +19,9 @@ enum class ControlMessageType : uint8_t {
     IdrRequest = 3,
     SessionClose = 4,
     BitrateCommand = 5,
+    TransportFeedback = 6,
+    ControlData = 7,
+    TelemetryData = 8,
 };
 
 // A = media sender side (sender app upstream, relay downstream)
@@ -80,6 +83,7 @@ public:
 
     Result<void> open(uint16_t local_port, const std::string& bind_device = "");
     uint16_t localPort() const { return local_port_; }
+    int socketFd() const { return fd_; }
 
     Result<SessionId> addSession(const std::string& session_name, ControlSide local_side,
                                  const std::string& test_key);
