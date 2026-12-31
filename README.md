@@ -9,6 +9,7 @@ LVP 是面向无人机/低空链路的视频传输实验工程，提供 **LVP ov
 - **原生 WebRTC peer**：`webrtcbin` 双端收发器、H.264/H.265、TCP 行协议 SDP/ICE 信令、DataChannel PING/PONG、NACK + RTX + ULPFEC、帧内时间戳延迟测量与质量校验。
 - **弱网验证**：`LD_PRELOAD` 出站确定性丢包/延迟注入、WebRTC baseline/完整 profile 对比、SRT 与 WebRTC 对比脚本。
 - **Gate B 抓包验证**：RTCP PLI/FIR/NACK 与发送端 IDR/forced-keyframe 行为的自动化验证。
+- **原生 RTP 最小可控路径**：H.264 + UDP RTP + LVP 加密控制通道（不含 ICE/DTLS/NACK/FEC），用于验证 GDR 刷新与可控 IDR 请求闭环。
 
 ## 依赖
 
@@ -68,6 +69,7 @@ cmake --build build -j
 | `build/lvp_relay` | LVP 中继/多路 fan-out |
 | `build/lvp_rtsp_server` | RTSP 出口辅助程序 |
 | `build/lvp_webrtc_peer` | 原生 WebRTC 双端 peer（`--role sender|receiver`） |
+| `build/lvp_rtp_peer` | 最小可控原生 RTP peer（H.264 + UDP + LVP 控制通道 IDR） |
 | `build/lvp_webrtc_probe` | WebRTC/GStreamer 能力探针 |
 | `build/lvp_gst_bridge` | decode-encode 隔离桥 |
 | `build/lvp_srt_probe` / `build/lvp_srt_spike` | SRT 能力与基线工具 |
@@ -94,6 +96,9 @@ bash tests/srt_vs_webrtc_weak.sh build build
 
 # Gate B：RTCP PLI/FIR 抓包与 webrtcbin 可控性验证
 bash tests/gateb_pli_fir_e2e.sh build build
+
+# 原生 RTP 最小可控路径：IDR/GDR/手动 IDR/QoE IDR 闭环
+bash tests/native_rtp_e2e.sh build build
 ```
 
 ## WebRTC peer 快速运行
@@ -118,6 +123,30 @@ bash tests/gateb_pli_fir_e2e.sh build build
 - `--latency-ms N`、`--duration-s N`
 - `--connected-marker PATH`：连接建立后写标记文件，用于弱网触发
 - `--request-keyframes-ms M1,M2`：接收端 Gate B 测试钩子（发送上游 keyframe 请求）
+
+## 原生 RTP 最小可控路径
+
+`lvp_rtp_peer` 用于验证 GDR 与可控 IDR，不承担浏览器/标准 WebRTC 互操作：
+
+- H.264 + UDP RTP（`x264enc` / `rtph264pay` / `rtpjitterbuffer` / `rtph264depay` / `avdec_h264`）；
+- 不含 ICE/DTLS/SRTP、NACK/RTX/FEC，仅用于本机/私有链路闭环；
+- 接收端通过现有加密 `ControlEndpoint` 发送 `IdrRequest`（手动测试或 QoE 损坏触发）；
+- 发送端收到请求后向编码器发 `force-key-unit` 事件；没有 `webrtcbin` 自动 PLI→IDR 干扰；
+- 支持 `--refresh-mode idr|gdr`：GDR 模式下 x264enc 使用 `intra-refresh=true`，输出 `idr_frames` 与 `recovery_point_frames` 供对比。
+
+快速运行：
+
+```bash
+# 终端 1：接收端
+./build/lvp_rtp_peer --role receiver --rtp-port 41000 --control-port 41002 \
+  --peer-control-host 127.0.0.1 --peer-control-port 41001 --duration-s 8 --latency-ms 100
+
+# 终端 2：发送端
+./build/lvp_rtp_peer --role sender --rtp-port 41000 --control-port 41001 \
+  --width 320 --height 180 --fps 30 --bitrate-kbps 800 --key-int-max 30 --duration-s 5
+```
+
+`tests/native_rtp_e2e.sh` 覆盖：IDR 基线、GDR 无周期 IDR（首帧 IDR + recovery point SEI）、手动 IDR 请求闭环、20% 丢包下 QoE 自动 IDR 与关闭 QoE 的对照。
 
 ## Gate B 结论说明
 

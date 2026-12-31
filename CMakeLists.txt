@@ -171,6 +171,15 @@ if(LVP_GSTREAMER_FOUND)
         message(STATUS "LVP: native WebRTC peer disabled (missing gst/webrtc dev headers or libgstwebrtc)")
     endif()
 
+    # Minimal controllable native RTP path (H.264 + UDP + LVP control channel).
+    add_executable(lvp_rtp_peer tools/lvp_rtp_peer.cpp)
+    target_include_directories(lvp_rtp_peer PRIVATE
+        "${GST_INCLUDE_DIR}" "${GLIB_INCLUDE_DIR}" "${GLIBCONFIG_INCLUDE_DIR}")
+    target_compile_options(lvp_rtp_peer PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(lvp_rtp_peer PRIVATE
+        lvp_sdk lvp_core "${GSTREAMER_LIB}" "${GSTAPP_LIB}" "${GSTVIDEO_LIB}" "${GOBJECT_LIB}"
+        "${GLIB_LIB}" Threads::Threads)
+
     # Optional RTSP server egress helper (GStreamer RTSP Server library).
     set(RTSP_SERVER_PREFIX "" CACHE PATH "Optional GStreamer RTSP Server prefix")
     find_path(RTSP_SERVER_INCLUDE_DIR gst/rtsp-server/rtsp-server.h
@@ -255,6 +264,13 @@ if(LVP_BUILD_TESTS)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/gateb_pli_fir_e2e.sh"
                     "$<TARGET_FILE_DIR:lvp_webrtc_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
         set_tests_properties(gateb_pli_fir_e2e PROPERTIES TIMEOUT 180)
+    endif()
+
+    if(TARGET lvp_rtp_peer AND TARGET lvp_udp_impair)
+        add_test(NAME native_rtp_e2e
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rtp_e2e.sh"
+                    "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
+        set_tests_properties(native_rtp_e2e PROPERTIES TIMEOUT 120)
     endif()
 
     if(LVP_GSTREAMER_FOUND)
