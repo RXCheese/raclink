@@ -99,6 +99,9 @@ bash tests/gateb_pli_fir_e2e.sh build build
 
 # 原生 RTP 最小可控路径：IDR/GDR/手动 IDR/QoE IDR 闭环
 bash tests/native_rtp_e2e.sh build build
+
+# GDR 收益对比：帧大小峰值、延迟、质量、弱网恢复与 IDR 回退
+bash tests/gdr_benefit_e2e.sh build build
 ```
 
 ## WebRTC peer 快速运行
@@ -147,6 +150,8 @@ bash tests/native_rtp_e2e.sh build build
 ```
 
 `tests/native_rtp_e2e.sh` 覆盖：IDR 基线、GDR 无周期 IDR（首帧 IDR + recovery point SEI）、手动 IDR 请求闭环、20% 丢包下 QoE 自动 IDR 与关闭 QoE 的对照。
+
+`tests/gdr_benefit_e2e.sh` 进一步对比 IDR 与 GDR 在干净/10% 丢包/20% 丢包、QoE-IDR 开/关以及手动 IDR 回退下的帧大小峰值、延迟与有效帧率，并输出 `GDR_S1`~`GDR_S5` 判定和 `GDR_BENEFIT_VERDICT`。
 
 ## Gate B 结论说明
 

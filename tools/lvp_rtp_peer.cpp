@@ -193,6 +193,8 @@ struct PeerState {
     std::atomic<TimestampNs> first_decoded_ns{0};
     std::mutex latency_mu;
     std::vector<double> latency_ms;
+    std::mutex frame_bytes_mu;
+    std::vector<uint32_t> frame_bytes;
     std::atomic<bool> qoe_idr_pending{false};
 
     std::vector<bool> manual_sent;
@@ -210,6 +212,10 @@ GstPadProbeReturn encoderSrcProbe(GstPad*, GstPadProbeInfo* info, gpointer user_
     GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
     if (!buf) return GST_PAD_PROBE_OK;
     st->encoded_frames.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(st->frame_bytes_mu);
+        st->frame_bytes.push_back(static_cast<uint32_t>(gst_buffer_get_size(buf)));
+    }
     GstMapInfo map{};
     if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
         const EncodedFacts facts = scanH264AccessUnit(map.data, map.size);
@@ -245,6 +251,9 @@ bool sendIdrRequest(PeerState* st, uint8_t reason) {
 
 bool sendForceKeyUnit(PeerState* st) {
     if (!st->encoder) return false;
+    // In GDR mode x264enc turns this event into a GDR-cycle restart/recovery
+    // point, not an IDR. True IDR fallback under GDR needs encoder restart and
+    // is tracked by the GDR comparison report rather than faked here.
     GstEvent* ev = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
     const gboolean ok = gst_element_send_event(st->encoder, ev);
     if (!ok) {
@@ -493,6 +502,45 @@ std::string latencyJson(PeerState* st) {
        << "\"latency_ms_p95\":" << percentile(values, 0.95) << ","
        << "\"latency_ms_p99\":" << percentile(values, 0.99) << ","
        << "\"latency_ms_max\":" << percentile(values, 1.0);
+    return os.str();
+}
+
+std::string frameBytesJson(PeerState* st) {
+    std::vector<uint32_t> values;
+    {
+        std::lock_guard<std::mutex> lock(st->frame_bytes_mu);
+        values = st->frame_bytes;
+    }
+    std::vector<uint32_t> steady;
+    if (values.size() > 1) steady.assign(values.begin() + 1, values.end());
+    auto pct = [](std::vector<uint32_t> v, double p) -> uint32_t {
+        if (v.empty()) return 0;
+        std::sort(v.begin(), v.end());
+        const double rank = p * static_cast<double>(v.size() - 1);
+        const size_t idx = static_cast<size_t>(std::floor(rank));
+        return v[idx];
+    };
+    uint64_t sum = 0;
+    uint32_t vmin = values.empty() ? 0 : values.front();
+    uint32_t vmax = 0;
+    for (uint32_t v : values) {
+        sum += v;
+        vmin = std::min(vmin, v);
+        vmax = std::max(vmax, v);
+    }
+    const double avg = values.empty() ? 0.0 : static_cast<double>(sum) / values.size();
+    std::ostringstream os;
+    os.precision(1);
+    os << std::fixed;
+    os << "\"frame_bytes_min\":" << vmin << ","
+       << "\"frame_bytes_avg\":" << avg << ","
+       << "\"frame_bytes_p50\":" << pct(values, 0.50) << ","
+       << "\"frame_bytes_p95\":" << pct(values, 0.95) << ","
+       << "\"frame_bytes_p99\":" << pct(values, 0.99) << ","
+       << "\"frame_bytes_max\":" << vmax << ","
+       << "\"steady_frames\":" << steady.size() << ","
+       << "\"steady_frame_bytes_p99\":" << pct(steady, 0.99) << ","
+       << "\"steady_frame_bytes_max\":" << (steady.empty() ? 0u : *std::max_element(steady.begin(), steady.end())) << ",";
     return os.str();
 }
 
@@ -799,7 +847,8 @@ int main(int argc, char** argv) {
             "{\"role\":\"sender\",\"frames_pushed\":%llu,\"encoded_frames\":%llu,"
             "\"idr_frames\":%llu,\"recovery_point_frames\":%llu,\"forced_keyframes\":%llu,"
             "\"idr_requests_received\":%llu,\"idr_requests_throttled\":%llu,"
-            "\"control_rx\":%llu,\"refresh_mode\":\"%s\",\"key_int_max\":%d,\"elapsed_s\":%.2f}\n",
+            "\"control_rx\":%llu,\"refresh_mode\":\"%s\",\"key_int_max\":%d,%s"
+            "\"elapsed_s\":%.2f}\n",
             static_cast<unsigned long long>(st.frames_pushed.load()),
             static_cast<unsigned long long>(st.encoded_frames.load()),
             static_cast<unsigned long long>(st.idr_frames.load()),
@@ -808,7 +857,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(st.idr_requests_received.load()),
             static_cast<unsigned long long>(st.idr_requests_throttled.load()),
             static_cast<unsigned long long>(st.control_rx.load()),
-            cfg.refresh_mode.c_str(), cfg.key_int_max, elapsed);
+            cfg.refresh_mode.c_str(), cfg.key_int_max, frameBytesJson(&st).c_str(), elapsed);
     } else {
         const uint64_t decoded = st.frames_decoded.load();
         const uint64_t valid = st.valid_frames.load();

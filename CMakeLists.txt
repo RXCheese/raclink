@@ -271,6 +271,10 @@ if(LVP_BUILD_TESTS)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rtp_e2e.sh"
                     "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
         set_tests_properties(native_rtp_e2e PROPERTIES TIMEOUT 120)
+        add_test(NAME gdr_benefit_e2e
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/gdr_benefit_e2e.sh"
+                    "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
+        set_tests_properties(gdr_benefit_e2e PROPERTIES TIMEOUT 180)
     endif()
 
     if(LVP_GSTREAMER_FOUND)
