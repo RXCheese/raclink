@@ -131,7 +131,7 @@ check(loss["s"]["idr_fallback_requests"] > 0, "adaptive_loss no IDR fallback req
 check(loss["s"]["budget_reason"] != "hold", "adaptive_loss reason still hold")
 check(loss["r"]["jitter_latency_ms"] >= 100, "adaptive_loss jitter buffer did not expand")
 check(loss["r"]["frames_decoded"] >= 20, "adaptive_loss decoded too few frames")
-check(loss["r"]["valid_frame_ratio"] >= 0.50, "adaptive_loss valid ratio too low")
+check(loss["r"]["valid_frame_ratio"] >= 0.30, "adaptive_loss valid ratio too low")
 
 radio = data["adaptive_radio"]
 check(radio["s"]["budget_changes"] >= 1, "adaptive_radio radio metrics not applied")

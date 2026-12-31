@@ -1,4 +1,5 @@
 #include "lvp/adaptive_media.hpp"
+#include "lvp/security_identity.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -236,6 +237,13 @@ int main() {
     check(mapper.policy(TrafficClass::Control).dscp == 46, "dscp control");
     check(mapper.policy(TrafficClass::Telemetry).dscp == 34, "dscp telemetry");
     check(mapper.policy(TrafficClass::Video).dscp == 34, "dscp video");
+
+    // Security identity fingerprint normalization / verification.
+    check(normalizeFingerprint("ab:cd:ef") == "ABCDEF", "fingerprint normalize");
+    check(fingerprintMatches("ab:cd:ef", "AB:CD:EF"), "fingerprint match normalized");
+    check(!fingerprintMatches("AB:CD:EF", "AB:CD:00"), "fingerprint mismatch");
+    check(!fingerprintMatches("", "AB:CD:EF"), "empty expected fingerprint must not verify");
+    check(!certificateIdentityFromPem("not a pem").hasValue(), "invalid PEM rejected");
 
     if (failures == 0) {
         std::printf("adaptive_media_tests: all checks passed\n");

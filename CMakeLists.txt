@@ -71,10 +71,11 @@ add_library(lvp_core STATIC
     src/link_aware_controller.cpp
     src/adaptive_media.cpp
     src/qos.cpp
+    src/security_identity.cpp
 )
 target_include_directories(lvp_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(lvp_core PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(lvp_core PUBLIC Threads::Threads)
+target_link_libraries(lvp_core PUBLIC Threads::Threads OpenSSL::Crypto)
 
 add_library(lvp_srt STATIC
     src/srt_transport.cpp
@@ -285,6 +286,10 @@ if(LVP_BUILD_TESTS)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/adaptive_transport_e2e.sh"
                     "$<TARGET_FILE_DIR:lvp_rtp_peer>" "$<TARGET_FILE_DIR:lvp_udp_impair>")
         set_tests_properties(adaptive_transport_e2e PROPERTIES TIMEOUT 120)
+        add_test(NAME dtls_srtp_e2e
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/dtls_srtp_e2e.sh"
+                    "$<TARGET_FILE_DIR:lvp_rtp_peer>")
+        set_tests_properties(dtls_srtp_e2e PROPERTIES TIMEOUT 60)
     endif()
 
     add_executable(lvp_adaptive_tests tests/adaptive_media_tests.cpp)

@@ -108,6 +108,9 @@ bash tests/gdr_period_scan_e2e.sh build build
 
 # 自适应传输：反馈/无线电指标 -> MediaController -> 码率/fps/分辨率
 bash tests/adaptive_transport_e2e.sh build build
+
+# DTLS-SRTP 安全传输 + 证书指纹身份校验（GDR over DTLS-SRTP）
+bash tests/dtls_srtp_e2e.sh build
 ```
 
 ## WebRTC peer 快速运行
@@ -172,7 +175,38 @@ bash tests/adaptive_transport_e2e.sh build build
 - **发送端 pacing/有界队列**：`TokenBucketPacer` 挂在 RTP 输出 pad 上对包做限速；核心库提供 `BoundedFrameQueue`（有界帧队列/丢旧帧策略）。
 - **接收端自适应 jitter buffer**：`AdaptiveJitterBuffer` 按 RTT/抖动/丢包调整 `rtpjitterbuffer latency`。
 - **控制/遥测独立 QoS 平面**：`ControlData` ping/echo 与 `TelemetryData` 走加密控制通道，独立于视频 RTP；控制 DSCP 46、视频/遥测 DSCP 34，核心库提供严格优先级 `PriorityQosScheduler`（Control > Telemetry > Video，队列满时优先丢低优先级）。
-- **状态说明**：`--adaptive` 默认关闭，保持既有 GDR/IDR 回归参数可复现；当前原生路径的 ICE/DTLS-SRTP、NACK/RTX/FEC 与安全身份尚未接入本适配层（标准 WebRTC 骨架仍由 `lvp_webrtc_peer` 提供），是下一阶段工作。
+- **状态说明**：`--adaptive` 默认关闭，保持既有 GDR/IDR 回归参数可复现；原生路径的 NACK/RTX/FEC 与 ICE 仍待接入（标准 WebRTC 骨架仍由 `lvp_webrtc_peer` 提供）。
+
+### DTLS-SRTP 安全传输与身份认证（`--dtls-srtp`）
+
+原生 RTP peer 支持通过 GStreamer `dtlssrtpenc/dtlssrtpdec` 对 RTP 媒体进行 DTLS-SRTP 加密：
+
+- 发送端：主 RTP → `dtlssrtpenc(is-client=true)` 加密后发送；`dtlssrtpdec` 接收对端握手/回传路径。
+- 接收端：`dtlssrtpdec` 接收并解密 RTP/RTCP；配对 `dtlssrtpenc(is-client=false)` 将 DTLS 握手响应回传。
+- 双方通过 `--dtls-cert` 加载各自 X509 证书+私钥 PEM，输出 `own_fingerprint` / `remote_fingerprint`（SHA-256）。
+- `--expected-peer-fingerprint` 校验对端证书指纹；不匹配时置 `identity_failed=true` 并以退出码 3 拒绝会话。
+- `tests/dtls_srtp_e2e.sh` 同时覆盖正向“GDR over DTLS-SRTP + 双向身份校验”和负向“错误指纹拒绝”。
+
+示例：
+
+```bash
+# 证书（openssl）
+openssl req -x509 -newkey rsa:2048 -nodes -keyout s.key -out s.crt -days 2 -subj "/CN=lvp-sender"
+cat s.crt s.key > s.pem
+SFP=$(openssl x509 -in s.crt -noout -fingerprint -sha256 | cut -d= -f2)
+
+# 接收端（示例端口）
+./build/lvp_rtp_peer --role receiver --rtp-port 41610 --control-port 41612 \
+  --peer-control-port 41611 --dtls-srtp --dtls-peer-port 41613 \
+  --dtls-cert r.pem --expected-peer-fingerprint "$SFP" --duration-s 7
+
+# 发送端
+./build/lvp_rtp_peer --role sender --rtp-port 41610 --control-port 41611 \
+  --peer-control-port 41612 --dtls-srtp --dtls-local-port 41613 \
+  --dtls-cert s.pem --expected-peer-fingerprint "$RFP" --refresh-mode gdr --duration-s 4
+```
+
+说明：当前 DTLS-SRTP 走直连 UDP 端口，ICE/NAT 穿透及 NACK/RTX/FEC 是下一阶段接入项。
 
 ## Gate B 结论说明
 

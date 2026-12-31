@@ -34,6 +34,7 @@
 #include "lvp/adaptive_media.hpp"
 #include "lvp/control_channel.hpp"
 #include "lvp/qos.hpp"
+#include "lvp/security_identity.hpp"
 
 namespace {
 
@@ -45,7 +46,10 @@ using lvp::ControlReceived;
 using lvp::ControlSide;
 using lvp::IdrRequest;
 using lvp::AdaptiveJitterBuffer;
+using lvp::certificateIdentityFromPem;
 using lvp::decodeTransportFeedback;
+using lvp::fingerprintMatches;
+using lvp::loadCertificateIdentityFile;
 using lvp::DscpQosMapper;
 using lvp::encodeTransportFeedback;
 using lvp::JitterBufferConfig;
@@ -114,6 +118,15 @@ struct Config {
     double radio_rtt_ms = 0.0;
     double radio_queue_delay_ms = 0.0;
     int radio_bandwidth_kbps = 0;
+
+    // DTLS-SRTP secure transport + certificate identity verification.
+    bool dtls_srtp = false;
+    int dtls_local_port = 0;       // sender: local port for returned DTLS/SRTP
+    std::string dtls_peer_host = "127.0.0.1";
+    int dtls_peer_port = 0;        // receiver: destination of returned DTLS/SRTP
+    std::string dtls_cert_path;    // combined cert+key PEM; default built-in cert
+    std::string expected_peer_fingerprint;
+    std::string dtls_connection_id;  // default: session_name
 };
 
 double percentile(std::vector<double> values, double p);
@@ -276,6 +289,20 @@ struct PeerState {
     std::unique_ptr<AdaptiveJitterBuffer> jitter_controller;
     DscpQosMapper qos_mapper;
     std::unique_ptr<TokenBucketPacer> pacer;
+
+    // DTLS-SRTP state / identity.
+    GstElement* dtls_enc = nullptr;
+    GstElement* dtls_dec = nullptr;
+    std::string dtls_pem;
+    std::string dtls_connection_id;
+    std::string own_fingerprint;
+    std::string remote_fingerprint;
+    std::atomic<bool> dtls_connected{false};
+    std::atomic<bool> dtls_failed{false};
+    std::atomic<bool> identity_verified{false};
+    std::atomic<bool> identity_failed{false};
+    std::atomic<int> dtls_state{0};
+    bool identity_checked = false;
 
     std::atomic<TimestampNs> first_decoded_ns{0};
     std::mutex latency_mu;
@@ -600,6 +627,8 @@ void serviceReceiverRequests(PeerState* st) {
     serviceReceiverAdaptive(st, now);
 }
 
+void serviceDtlsState(PeerState* st);
+
 gboolean onTimer(gpointer data) {
     auto* st = static_cast<PeerState*>(data);
     if (st->stop.load()) return G_SOURCE_REMOVE;
@@ -609,6 +638,7 @@ gboolean onTimer(gpointer data) {
     } else {
         serviceReceiverRequests(st);
     }
+    serviceDtlsState(st);
     const double elapsed = std::chrono::duration<double>(Clock::now() - st->start_time).count();
     const double limit = st->cfg.duration_s + (st->cfg.role == Role::Sender ? 1.5 : 0.0);
     if (elapsed >= limit) {
@@ -881,6 +911,8 @@ void printUsage(const char* argv0) {
         "  [--min/max-height N] [--gdr-min/max-period-frames N] [--no-adaptive-jitter]\n"
         "  [--radio-snr-db X] [--radio-rssi-dbm X] [--radio-loss F] [--radio-rtt-ms X]\n"
         "  [--radio-queue-delay-ms X] [--radio-bandwidth-kbps N]\n"
+        "  [--dtls-srtp] [--dtls-local-port N] [--dtls-peer-host H] [--dtls-peer-port N]\n"
+        "  [--dtls-cert PATH] [--expected-peer-fingerprint FP] [--dtls-connection-id ID]\n"
         "  [--qoe-idr|--no-qoe-idr] [--idr-min-interval-ms N] [--session-name S]\n"
         "  [--request-keyframes-ms M1,M2] [--connected-marker PATH]\n",
         argv0);
@@ -1041,6 +1073,32 @@ bool parseArgs(int argc, char** argv, Config& cfg) {
             const char* v = next();
             if (!v) return false;
             cfg.radio_bandwidth_kbps = std::atoi(v);
+        } else if (arg == "--dtls-srtp") {
+            cfg.dtls_srtp = true;
+        } else if (arg == "--dtls-local-port") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.dtls_local_port = std::atoi(v);
+        } else if (arg == "--dtls-peer-host") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.dtls_peer_host = v;
+        } else if (arg == "--dtls-peer-port") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.dtls_peer_port = std::atoi(v);
+        } else if (arg == "--dtls-cert") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.dtls_cert_path = v;
+        } else if (arg == "--expected-peer-fingerprint") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.expected_peer_fingerprint = v;
+        } else if (arg == "--dtls-connection-id") {
+            const char* v = next();
+            if (!v) return false;
+            cfg.dtls_connection_id = v;
         } else if (arg == "--request-keyframes-ms") {
             const char* v = next();
             if (!v) return false;
@@ -1196,6 +1254,272 @@ void setupReceiverPipeline(PeerState* st) {
     }
 }
 
+bool linkSrcToRequest(GstElement* src, GstElement* dst, const char* req_pad) {
+    GstPad* sp = gst_element_get_static_pad(src, "src");
+    if (!sp) return false;
+    GstPad* dp = gst_element_request_pad_simple(dst, req_pad);
+    if (!dp) {
+        gst_object_unref(sp);
+        return false;
+    }
+    const GstPadLinkReturn r = gst_pad_link(sp, dp);
+    gst_object_unref(sp);
+    gst_object_unref(dp);
+    return r == GST_PAD_LINK_OK;
+}
+
+bool linkStatic(GstElement* src, GstElement* dst) {
+    GstPad* sp = gst_element_get_static_pad(src, "src");
+    GstPad* dp = gst_element_get_static_pad(dst, "sink");
+    if (!sp || !dp) {
+        if (sp) gst_object_unref(sp);
+        if (dp) gst_object_unref(dp);
+        return false;
+    }
+    const GstPadLinkReturn r = gst_pad_link(sp, dp);
+    gst_object_unref(sp);
+    gst_object_unref(dp);
+    return r == GST_PAD_LINK_OK;
+}
+
+bool linkNamedStatic(GstElement* src, const char* src_pad, GstElement* dst) {
+    GstPad* sp = gst_element_get_static_pad(src, src_pad);
+    GstPad* dp = gst_element_get_static_pad(dst, "sink");
+    if (!sp || !dp) {
+        if (sp) gst_object_unref(sp);
+        if (dp) gst_object_unref(dp);
+        return false;
+    }
+    const GstPadLinkReturn r = gst_pad_link(sp, dp);
+    gst_object_unref(sp);
+    gst_object_unref(dp);
+    return r == GST_PAD_LINK_OK;
+}
+
+void computeOwnFingerprint(PeerState* st) {
+    if (!st->cfg.dtls_srtp || st->own_fingerprint.size() > 0) return;
+    if (!st->dtls_dec) return;
+    gchar* pem = nullptr;
+    g_object_get(st->dtls_dec, "pem", &pem, nullptr);
+    if (pem) {
+        auto id = certificateIdentityFromPem(pem);
+        if (id) st->own_fingerprint = id.value().fingerprint_sha256;
+        g_free(pem);
+    }
+}
+
+void setupSenderPipelineSecure(PeerState* st) {
+    const int key_int_max =
+        st->cfg.refresh_mode == "gdr" ? effectiveGdrPeriod(st->cfg) : st->cfg.key_int_max;
+    st->pipeline = gst_pipeline_new("secure-sender");
+    GstElement* appsrc = gst_element_factory_make("appsrc", "vsrc");
+    GstElement* scale = gst_element_factory_make("videoscale", "vdscale");
+    GstElement* rescfg = gst_element_factory_make("capsfilter", "rescfg");
+    GstElement* enc = gst_element_factory_make("x264enc", "enc");
+    GstElement* parse = gst_element_factory_make("h264parse", "parse");
+    GstElement* pay = gst_element_factory_make("rtph264pay", "pay");
+    GstElement* dtlse = gst_element_factory_make("dtlssrtpenc", "dtlse");
+    GstElement* dtlsd = gst_element_factory_make("dtlssrtpdec", "dtlsd_in");
+    GstElement* rtpsink = gst_element_factory_make("udpsink", "rtpsink");
+    GstElement* udpin = gst_element_factory_make("udpsrc", "dtlsin");
+    GstElement* fake1 = gst_element_factory_make("fakesink", "f1");
+    GstElement* fake2 = gst_element_factory_make("fakesink", "f2");
+    if (!st->pipeline || !appsrc || !scale || !rescfg || !enc || !parse || !pay || !dtlse ||
+        !dtlsd || !rtpsink || !udpin || !fake1 || !fake2) {
+        std::fprintf(stderr, "[rtp] secure sender elements missing (dtlssrtp plugin?)\n");
+        return;
+    }
+    GstCaps* rescaps = gst_caps_new_simple(
+        "video/x-raw", "format", G_TYPE_STRING, "I420", "width", G_TYPE_INT, st->cfg.width,
+        "height", G_TYPE_INT, st->cfg.height, nullptr);
+    g_object_set(rescfg, "caps", rescaps, nullptr);
+    gst_caps_unref(rescaps);
+    GstCaps* raw = gst_caps_new_simple(
+        "video/x-raw", "format", G_TYPE_STRING, "I420", "width", G_TYPE_INT, st->cfg.width,
+        "height", G_TYPE_INT, st->cfg.height, "framerate", GST_TYPE_FRACTION, st->cfg.fps, 1,
+        nullptr);
+    g_object_set(appsrc, "caps", raw, "is-live", TRUE, "format", GST_FORMAT_TIME,
+                 "do-timestamp", FALSE, nullptr);
+    gst_caps_unref(raw);
+    gst_util_set_object_arg(G_OBJECT(enc), "tune", "zerolatency");
+    gst_util_set_object_arg(G_OBJECT(enc), "speed-preset", "ultrafast");
+    g_object_set(enc, "key-int-max", key_int_max, "bitrate", st->cfg.bitrate_kbps, nullptr);
+    if (st->cfg.refresh_mode == "gdr") {
+        g_object_set(enc, "intra-refresh", TRUE, nullptr);
+        std::fprintf(stderr, "[rtp] encoder refresh-mode=gdr intra-refresh=true (DTLS-SRTP)\n");
+    }
+    g_object_set(parse, "config-interval", -1, nullptr);
+    g_object_set(pay, "pt", 96, "config-interval", -1, nullptr);
+    g_object_set(dtlse, "is-client", TRUE, "connection-id",
+                 st->dtls_connection_id.c_str(), nullptr);
+    g_object_set(dtlsd, "connection-id", st->dtls_connection_id.c_str(), nullptr);
+    if (!st->dtls_pem.empty()) g_object_set(dtlsd, "pem", st->dtls_pem.c_str(), nullptr);
+    g_object_set(rtpsink, "host", st->cfg.rtp_host.c_str(), "port", st->cfg.rtp_port,
+                 "qos-dscp", 34, "sync", FALSE, "async", FALSE, nullptr);
+    g_object_set(udpin, "port", st->cfg.dtls_local_port, nullptr);
+    g_object_set(fake1, "sync", FALSE, "async", FALSE, nullptr);
+    g_object_set(fake2, "sync", FALSE, "async", FALSE, nullptr);
+    gst_bin_add_many(GST_BIN(st->pipeline), appsrc, scale, rescfg, enc, parse, pay, dtlse, dtlsd,
+                     rtpsink, udpin, fake1, fake2, nullptr);
+    if (!gst_element_link_many(appsrc, scale, rescfg, enc, parse, pay, nullptr) ||
+        !linkSrcToRequest(pay, dtlse, "rtp_sink_0") || !linkStatic(dtlse, rtpsink) ||
+        !linkStatic(udpin, dtlsd) || !linkNamedStatic(dtlsd, "rtp_src", fake1) ||
+        !linkNamedStatic(dtlsd, "rtcp_src", fake2)) {
+        std::fprintf(stderr, "[rtp] failed to link secure sender chain\n");
+        return;
+    }
+    st->appsrc = appsrc;
+    st->encoder = enc;
+    st->rescaps = rescfg;
+    st->dtls_enc = dtlse;
+    st->dtls_dec = dtlsd;
+    st->target_fps.store(st->cfg.fps > 0 ? st->cfg.fps : 30);
+    st->target_width.store(st->cfg.width);
+    st->target_height.store(st->cfg.height);
+    attachEncoderProbe(st);
+    if (st->cfg.adaptive) {
+        st->pacer = std::make_unique<TokenBucketPacer>(
+            static_cast<uint32_t>(std::max(1, st->cfg.bitrate_kbps)) * 1000u);
+        GstPad* psrc = gst_element_get_static_pad(pay, "src");
+        if (psrc) {
+            gst_pad_add_probe(psrc, GST_PAD_PROBE_TYPE_BUFFER, pacerPadProbe, st, nullptr);
+            gst_object_unref(psrc);
+        }
+    }
+    computeOwnFingerprint(st);
+}
+
+void setupReceiverPipelineSecure(PeerState* st) {
+    st->pipeline = gst_pipeline_new("secure-receiver");
+    GstElement* udpsrc = gst_element_factory_make("udpsrc", "rtpsrc");
+    GstElement* dtlsd = gst_element_factory_make("dtlssrtpdec", "dtlsd");
+    GstElement* rtpcap = gst_element_factory_make("capsfilter", "rtpcap");
+    GstElement* jitter = gst_element_factory_make("rtpjitterbuffer", "jitter");
+    GstElement* depay = gst_element_factory_make("rtph264depay", "depay");
+    GstElement* parse = gst_element_factory_make("h264parse", "parse");
+    GstElement* dec = gst_element_factory_make("avdec_h264", "dec");
+    GstElement* conv = gst_element_factory_make("videoconvert", "conv");
+    GstElement* capsf = gst_element_factory_make("capsfilter", "capsf");
+    st->appsink = gst_element_factory_make("appsink", "vsink");
+    GstElement* rtcp_sink = gst_element_factory_make("fakesink", "rtcp_sink");
+    GstElement* dtlse = gst_element_factory_make("dtlssrtpenc", "dtlse_out");
+    GstElement* reply_sink = gst_element_factory_make("udpsink", "dtls_reply");
+    if (!st->pipeline || !udpsrc || !dtlsd || !rtpcap || !jitter || !depay || !parse || !dec ||
+        !conv || !capsf || !st->appsink || !rtcp_sink || !dtlse || !reply_sink) {
+        std::fprintf(stderr, "[rtp] secure receiver elements missing (dtlssrtp plugin?)\n");
+        return;
+    }
+    GstCaps* rtp_caps = gst_caps_from_string(
+        "application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000");
+    g_object_set(rtpcap, "caps", rtp_caps, nullptr);
+    gst_caps_unref(rtp_caps);
+    GstCaps* i420 = gst_caps_from_string("video/x-raw,format=I420");
+    g_object_set(capsf, "caps", i420, nullptr);
+    gst_caps_unref(i420);
+    g_object_set(udpsrc, "port", st->cfg.rtp_port, nullptr);
+    g_object_set(dtlsd, "connection-id", st->dtls_connection_id.c_str(), nullptr);
+    if (!st->dtls_pem.empty()) g_object_set(dtlsd, "pem", st->dtls_pem.c_str(), nullptr);
+    g_object_set(dtlse, "is-client", FALSE, "connection-id", st->dtls_connection_id.c_str(),
+                 nullptr);
+    g_object_set(reply_sink, "host", st->cfg.dtls_peer_host.c_str(), "port",
+                 st->cfg.dtls_peer_port, "sync", FALSE, "async", FALSE, nullptr);
+    g_object_set(jitter, "latency", static_cast<guint>(st->cfg.latency_ms), "do-retransmission",
+                 FALSE, nullptr);
+    g_object_set(rtcp_sink, "sync", FALSE, "async", FALSE, nullptr);
+    g_object_set(st->appsink, "emit-signals", FALSE, "sync", FALSE, "max-buffers", 8, "drop", TRUE,
+                 nullptr);
+    gst_bin_add_many(GST_BIN(st->pipeline), udpsrc, dtlsd, rtpcap, jitter, depay, parse, dec, conv,
+                     capsf, st->appsink, rtcp_sink, dtlse, reply_sink, nullptr);
+    if (!linkStatic(udpsrc, dtlsd) || !linkStatic(dtlse, reply_sink) ||
+        !linkNamedStatic(dtlsd, "rtcp_src", rtcp_sink)) {
+        std::fprintf(stderr, "[rtp] failed to link secure receiver DTLS pads\n");
+        return;
+    }
+    GstPad* rtp_src = gst_element_get_static_pad(dtlsd, "rtp_src");
+    GstPad* cap_sink = gst_element_get_static_pad(rtpcap, "sink");
+    if (!rtp_src || !cap_sink || gst_pad_link(rtp_src, cap_sink) != GST_PAD_LINK_OK) {
+        if (rtp_src) gst_object_unref(rtp_src);
+        if (cap_sink) gst_object_unref(cap_sink);
+        std::fprintf(stderr, "[rtp] failed to link dtls rtp_src\n");
+        return;
+    }
+    gst_object_unref(rtp_src);
+    gst_object_unref(cap_sink);
+    if (!gst_element_link_many(rtpcap, jitter, depay, parse, dec, conv, capsf, st->appsink,
+                               nullptr)) {
+        std::fprintf(stderr, "[rtp] failed to link secure receiver media chain\n");
+        return;
+    }
+    st->jitter = jitter;
+    st->jitter_latency_ms.store(st->cfg.latency_ms);
+    if (st->cfg.adaptive && st->cfg.adaptive_jitter) {
+        JitterBufferConfig jcfg{};
+        jcfg.initial_ms = st->cfg.latency_ms;
+        jcfg.min_ms = std::min(40, st->cfg.latency_ms);
+        jcfg.max_ms = 400;
+        st->jitter_controller = std::make_unique<AdaptiveJitterBuffer>(
+            jcfg, static_cast<TimestampNs>(nowNs()));
+    }
+    st->dtls_dec = dtlsd;
+    st->dtls_enc = dtlse;
+    computeOwnFingerprint(st);
+}
+
+void serviceDtlsState(PeerState* st) {
+    if (!st->cfg.dtls_srtp || !st->dtls_dec) return;
+    gint state = 0;
+    g_object_get(st->dtls_dec, "connection-state", &state, nullptr);
+    st->dtls_state.store(state);
+    if (state == 4 && !st->dtls_connected.load()) {
+        st->dtls_connected.store(true);
+        gchar* peer_pem = nullptr;
+        g_object_get(st->dtls_dec, "peer-pem", &peer_pem, nullptr);
+        if (peer_pem) {
+            auto id = certificateIdentityFromPem(peer_pem);
+            if (id) st->remote_fingerprint = id.value().fingerprint_sha256;
+            g_free(peer_pem);
+        }
+        const bool need_verify = !st->cfg.expected_peer_fingerprint.empty();
+        if (need_verify) {
+            const bool ok =
+                fingerprintMatches(st->cfg.expected_peer_fingerprint, st->remote_fingerprint);
+            st->identity_verified.store(ok);
+            st->identity_failed.store(!ok);
+            st->identity_checked = true;
+            if (ok) {
+                std::fprintf(stderr, "[dtls] connected, peer identity verified: %s\n",
+                             st->remote_fingerprint.c_str());
+            } else {
+                std::fprintf(stderr, "[dtls] identity mismatch: expected=%s actual=%s\n",
+                             st->cfg.expected_peer_fingerprint.c_str(),
+                             st->remote_fingerprint.c_str());
+                st->stop.store(true);
+                if (st->loop) g_main_loop_quit(st->loop);
+            }
+        } else {
+            std::fprintf(stderr, "[dtls] connected, peer fingerprint=%s (not verified: no expected)\n",
+                         st->remote_fingerprint.c_str());
+        }
+    } else if (state == 2 && !st->dtls_connected.load()) {
+        st->dtls_failed.store(true);
+        std::fprintf(stderr, "[dtls] connection failed\n");
+        st->stop.store(true);
+        if (st->loop) g_main_loop_quit(st->loop);
+    }
+}
+
+std::string securityJson(PeerState* st, bool secure) {
+    std::ostringstream os;
+    os << "\"secure\":" << (secure ? "true" : "false") << ","
+       << "\"dtls_connected\":" << (st->dtls_connected.load() ? "true" : "false") << ","
+       << "\"identity_verified\":" << (st->identity_verified.load() ? "true" : "false") << ","
+       << "\"identity_failed\":" << (st->identity_failed.load() ? "true" : "false") << ","
+       << "\"dtls_state\":" << st->dtls_state.load() << ","
+       << "\"own_fingerprint\":\"" << st->own_fingerprint << "\","
+       << "\"remote_fingerprint\":\"" << st->remote_fingerprint << "\"";
+    return os.str();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1224,6 +1548,29 @@ int main(int argc, char** argv) {
 
     PeerState st;
     st.cfg = cfg;
+    if (cfg.dtls_srtp) {
+        if (cfg.role == Role::Sender && cfg.dtls_local_port <= 0) {
+            std::fprintf(stderr, "sender --dtls-srtp requires --dtls-local-port\n");
+            return 2;
+        }
+        if (cfg.role == Role::Receiver && cfg.dtls_peer_port <= 0) {
+            std::fprintf(stderr, "receiver --dtls-srtp requires --dtls-peer-port\n");
+            return 2;
+        }
+        st.dtls_connection_id =
+            cfg.dtls_connection_id.empty() ? cfg.session_name : cfg.dtls_connection_id;
+        if (!cfg.dtls_cert_path.empty()) {
+            auto id = loadCertificateIdentityFile(cfg.dtls_cert_path);
+            if (!id) {
+                std::fprintf(stderr, "dtls cert load failed: %s\n", id.error().message.c_str());
+                return 2;
+            }
+            st.dtls_pem = id.value().pem;
+            st.own_fingerprint = id.value().fingerprint_sha256;
+            std::fprintf(stderr, "[dtls] identity certificate loaded: %s\n",
+                         st.own_fingerprint.c_str());
+        }
+    }
     st.manual_sent.assign(cfg.request_keyframes_ms.size(), false);
     st.peer_control = ControlPeer{cfg.peer_control_host, static_cast<uint16_t>(cfg.peer_control_port)};
     auto co = st.control.open(static_cast<uint16_t>(cfg.control_port));
@@ -1270,9 +1617,17 @@ int main(int argc, char** argv) {
     }
 
     if (cfg.role == Role::Sender) {
-        setupSenderPipeline(&st);
+        if (cfg.dtls_srtp) {
+            setupSenderPipelineSecure(&st);
+        } else {
+            setupSenderPipeline(&st);
+        }
     } else {
-        setupReceiverPipeline(&st);
+        if (cfg.dtls_srtp) {
+            setupReceiverPipelineSecure(&st);
+        } else {
+            setupReceiverPipeline(&st);
+        }
     }
     if (!st.pipeline) {
         std::fprintf(stderr, "[rtp] pipeline setup failed\n");
@@ -1347,7 +1702,7 @@ int main(int argc, char** argv) {
             "\"bitrate_applies\":%llu,\"resolution_applies\":%llu,\"pacer_delays\":%llu,"
             "\"idr_fallback_requests\":%llu,\"control_data_tx\":%llu,"
             "\"control_data_rx\":%llu,\"telemetry_tx\":%llu,\"telemetry_rx\":%llu,"
-            "\"qos_dscp_control\":%d,\"qos_dscp_video\":34,%s,\"elapsed_s\":%.2f}\n",
+            "\"qos_dscp_control\":%d,\"qos_dscp_video\":34,%s,%s,\"elapsed_s\":%.2f}\n",
             static_cast<unsigned long long>(st.frames_pushed.load()),
             static_cast<unsigned long long>(st.encoded_frames.load()),
             static_cast<unsigned long long>(st.idr_frames.load()),
@@ -1375,7 +1730,7 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(st.telemetry_tx.load()),
             static_cast<unsigned long long>(st.telemetry_rx.load()),
             st.qos_mapper.policy(TrafficClass::Control).dscp, controlRttJson(&st).c_str(),
-            elapsed);
+            securityJson(&st, cfg.dtls_srtp).c_str(), elapsed);
     } else {
         const uint64_t decoded = st.frames_decoded.load();
         const uint64_t valid = st.valid_frames.load();
@@ -1404,7 +1759,7 @@ int main(int argc, char** argv) {
             "\"adaptive\":%s,\"feedback_sent\":%llu,\"jitter_latency_ms\":%llu,"
             "\"jitter_updates\":%llu,\"control_data_rx\":%llu,\"control_data_tx\":%llu,"
             "\"telemetry_tx\":%llu,\"telemetry_rx\":%llu,\"qos_dscp_control\":%d,"
-            "\"elapsed_s\":%.2f}\n",
+            "%s,\"elapsed_s\":%.2f}\n",
             static_cast<unsigned long long>(decoded), static_cast<unsigned long long>(valid),
             static_cast<unsigned long long>(invalid), valid_ratio,
             static_cast<unsigned long long>(clean), clean_ratio, bg_mae_avg,
@@ -1419,8 +1774,13 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(st.control_data_tx.load()),
             static_cast<unsigned long long>(st.telemetry_tx.load()),
             static_cast<unsigned long long>(st.telemetry_rx.load()),
-            st.qos_mapper.policy(TrafficClass::Control).dscp, elapsed);
+            st.qos_mapper.policy(TrafficClass::Control).dscp,
+            securityJson(&st, cfg.dtls_srtp).c_str(), elapsed);
     }
     std::fflush(stdout);
+    if (cfg.dtls_srtp &&
+        (st.dtls_failed.load() || st.identity_failed.load() || !st.dtls_connected.load())) {
+        return 3;
+    }
     return 0;
 }
